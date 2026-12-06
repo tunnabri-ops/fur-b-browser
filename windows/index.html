@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FUR-B</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar" aria-label="Sidebar">
+    <img class="side-logo" src="logo-mark.png" alt="FUR-B">
+    <button id="sideTabs" class="side-btn active" title="Tabs" type="button">▦</button>
+    <button id="sideBookmarks" class="side-btn" title="Bookmarks" type="button">★</button>
+    <button id="sideHistory" class="side-btn" title="History" type="button">◷</button>
+    <button id="sideDownloads" class="side-btn" title="Downloads" type="button">⬇</button>
+    <div class="side-spacer"></div>
+    <button id="sideMenu" class="side-btn" title="Menu" type="button">☰</button>
+  </aside>
+
+  <main class="main">
+    <div class="tabbar">
+      <div id="tabStrip" class="tab-strip" role="tablist"></div>
+      <button id="newTabBtn" class="new-tab" title="New Tab (Ctrl+T)" type="button">+</button>
+    </div>
+
+    <div class="toolbar">
+      <button id="backBtn" class="tool-btn" title="Back" type="button">‹</button>
+      <button id="forwardBtn" class="tool-btn" title="Forward" type="button">›</button>
+      <button id="reloadBtn" class="tool-btn" title="Reload" type="button">⟳</button>
+      <button id="homeBtn" class="tool-btn" title="Home" type="button">⌂</button>
+      <div class="address-wrap">
+        <span id="lockIcon" class="lock" aria-hidden="true">🔒</span>
+        <input id="addressBar" type="text" placeholder="Search or enter address"
+               autocomplete="off" spellcheck="false" aria-label="Address bar">
+      </div>
+      <button id="starBtn" class="tool-btn" title="Bookmark this page (Ctrl+D)" type="button">☆</button>
+      <button id="menuBtn" class="tool-btn" title="Menu" type="button">☰</button>
+    </div>
+
+    <div id="progress" class="progress hidden"><div id="progressBar" class="progress-bar"></div></div>
+
+    <section id="stage" class="stage"></section>
+    <div id="overlay" class="overlay hidden"></div>
+    <div id="toast" class="toast hidden" role="status"></div>
+  </main>
+</div>
+<script src="renderer.js"></script>
+</body>
+</html>
