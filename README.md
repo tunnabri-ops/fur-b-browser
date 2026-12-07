@@ -7,7 +7,7 @@ chrome, green-to-cyan accent, rounded pill address bar and a bottom
 toolbar built for one-thumb use on mobile. Everything runs on-device —
 no account, no server, no hosting.
 
-## Android (APK first) — v2.0.0
+## Android (APK first) — v2.1.0
 
 **Browsing**
 
@@ -36,12 +36,17 @@ no account, no server, no hosting.
 **Extensions**
 
 - Built in: Dark Web, Reader Boost, Video Tools, Link Cleaner
+- Upload extension files like Chrome/Brave: install `.crx`, `.zip`
+  (with `manifest.json`), `.js` or `.css` files from your device —
+  content scripts run on their matching pages, with an install
+  confirmation showing name, version and permissions
 - Add your own custom JS/CSS extensions, install from a URL, or pick
   from the one-tap gallery; enable, disable and delete any of them
 - Extensions run once per page, asynchronously, so they do not lag
   or break page loads
-- Honest limit: Chrome `.crx` extensions cannot run inside Android
-  WebView — FUR-B extensions are JS/CSS
+- Honest limit: the background/service-worker parts of Chrome
+  extensions cannot run inside Android WebView — their content
+  scripts (page JS/CSS) do run
 
 **Reading and tools**
 
