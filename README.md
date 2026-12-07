@@ -7,7 +7,7 @@ chrome, green-to-cyan accent, rounded pill address bar and a bottom
 toolbar built for one-thumb use on mobile. Everything runs on-device —
 no account, no server, no hosting.
 
-## Android (APK first) — v2.4.0
+## Android (APK first) — v2.5.0
 
 **Browsing**
 
@@ -40,9 +40,9 @@ no account, no server, no hosting.
   (with `manifest.json`), `.user.js`, `.js` or `.css` files from your
   device, no developer mode needed — large extensions up to 50 MB install, with code stored in app files so they do not lag the browser. Each content script runs only on its own matching pages
   (including `exclude_matches` and `document_start`), popup and
-  options pages open in the app (long-press an extension), a
+  options pages open full-screen in the app, a
   `chrome.storage`/`runtime`/`tabs` compatibility layer is provided,
-  and install shows name, version and permissions first. Tap an extension to enter it — its popup/settings page opens, and a newly installed extension opens right away so you can set it up
+  and install shows name, version and permissions first. Tap an extension to enter it — its popup/settings page opens full-screen, a newly installed extension opens right away for setup, and the puzzle button in the bottom toolbar opens extensions like the Chrome/Brave toolbar; popup pages load their own package files
 - Add your own custom JS/CSS extensions, install from a URL, or pick
   from the one-tap gallery; enable, disable and delete any of them
 - Extensions run once per page, asynchronously, so they do not lag
