@@ -7,7 +7,7 @@ chrome, green-to-cyan accent, rounded pill address bar and a bottom
 toolbar built for one-thumb use on mobile. Everything runs on-device —
 no account, no server, no hosting.
 
-## Android (APK first) — v2.2.0
+## Android (APK first) — v2.3.0
 
 **Browsing**
 
@@ -38,7 +38,7 @@ no account, no server, no hosting.
 - Built in: Dark Web, Reader Boost, Video Tools, Link Cleaner
 - Upload extension files like Chrome/Brave: install `.crx`, `.zip`
   (with `manifest.json`), `.user.js`, `.js` or `.css` files from your
-  device — each content script runs only on its own matching pages
+  device, no developer mode needed — large extensions up to 50 MB install, with code stored in app files so they do not lag the browser. Each content script runs only on its own matching pages
   (including `exclude_matches` and `document_start`), popup and
   options pages open in the app (long-press an extension), a
   `chrome.storage`/`runtime`/`tabs` compatibility layer is provided,
