@@ -1638,12 +1638,12 @@ public class MainActivity extends Activity {
                 new Runnable() {
             @Override public void run() { showSettings(); }
         });
-        addMenuRow(list, "About FUR-B", "Version 2.3.0 - Fast. Private. Beautiful.",
+        addMenuRow(list, "About FUR-B", "Version 2.4.0 - Fast. Private. Beautiful.",
                 new Runnable() {
             @Override public void run() {
                 new AlertDialog.Builder(MainActivity.this)
                         .setTitle("FUR-B")
-                        .setMessage("Version 2.3.0 - Fast. Private. Beautiful.\n\n"
+                        .setMessage("Version 2.4.0 - Fast. Private. Beautiful.\n\n"
                                 + "Tabs with groups, private tabs and split screen; "
                                 + "floating search suggestions; Brave by default plus "
                                 + "14 more search engines incl. SearXNG; custom JS/CSS "
@@ -2141,7 +2141,7 @@ public class MainActivity extends Activity {
         });
 
         sectionLabel(list, "ABOUT");
-        TextView about = sheetRow("FUR-B 2.3.0",
+        TextView about = sheetRow("FUR-B 2.4.0",
                 "Fast. Private. Beautiful. All settings and data stay on this device.");
         list.addView(about);
     }
@@ -3448,7 +3448,7 @@ public class MainActivity extends Activity {
         TextView note = text("Install extensions like Chrome or Brave: upload a "
                 + ".crx, .zip, .js or .css file, add from a URL, use the gallery, "
                 + "or write your own code. Tap to enable or disable. "
-                + "Long-press an extension for popup, options, details or delete.",
+                + "Tap an extension to open it and change its settings.",
                 12, MUTED, false);
         note.setPadding(dp(2), 0, dp(2), dp(12));
         sheet.addView(note);
@@ -3510,30 +3510,12 @@ public class MainActivity extends Activity {
                             ? " · v" + item.optString("version", "") : "")
                     + ((item.optString("popup", "").length() > 0
                             || item.optBoolean("hasPopup", false)) ? " · Popup" : "")
-                    + (enabled ? " · On" : " · Off");
+                    + (enabled ? " · On" : " · Off") + " · Tap to open ›";
             TextView row = sheetRow(label, detail);
             row.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    try {
-                        JSONObject current = items.optJSONObject(index);
-                        if (current != null) {
-                            current.put("enabled", !current.optBoolean("enabled", false));
-                            saveSaved("extensions", items);
-                            Toast.makeText(MainActivity.this,
-                                    current.optString("name") + (current.optBoolean("enabled")
-                                            ? " enabled" : " disabled"),
-                                    Toast.LENGTH_SHORT).show();
-                            Tab tab = currentTab();
-                            if (current.optBoolean("enabled", false)) {
-                                runExtensions(tab, "document_start");
-                                runExtensions(tab);
-                            } else {
-                                removeExtensionFromPage(tab,
-                                        current.optString("id", "ext"));
-                            }
-                        }
-                    } catch (Exception ignored) { }
-                    showExtensions();
+                    JSONObject current = items.optJSONObject(index);
+                    if (current != null) openExtensionHome(current);
                 }
             });
             row.setOnLongClickListener(new View.OnLongClickListener() {
@@ -3656,8 +3638,7 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    private void openExtensionPage(JSONObject item, String html, String title) {
-        LinearLayout sheet = overlaySheet(title);
+    private WebView extensionPageWebView(JSONObject item, String html) {
         WebView webView = new WebView(this);
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -3682,8 +3663,121 @@ public class MainActivity extends Activity {
         }
         webView.loadDataWithBaseURL("https://furb-extension.local/", full,
                 "text/html", "UTF-8", null);
-        sheet.addView(webView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
+        return webView;
+    }
+
+    private void openExtensionPage(JSONObject item, String html, String title) {
+        LinearLayout sheet = overlaySheet(title);
+        sheet.addView(extensionPageWebView(item, html),
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
+    }
+
+    // Tapping an extension enters it, like Chrome/Brave: its popup or
+    // settings page opens right away, with enable/disable below.
+    private void openExtensionHome(final JSONObject meta) {
+        final JSONObject item = getFullExtension(meta);
+        LinearLayout sheet = overlaySheet(item.optString("name", "Extension"));
+        String popup = item.optString("popup", "");
+        String options = item.optString("options", "");
+        if (popup.length() > 0) {
+            sheet.addView(extensionPageWebView(item, popup),
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(340)));
+        } else if (options.length() > 0) {
+            sheet.addView(extensionPageWebView(item, options),
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(340)));
+        } else {
+            TextView note = text("This extension has no settings page. "
+                    + "It works automatically on the pages it matches.\n\n"
+                    + item.optString("description", ""),
+                    13, MUTED, false);
+            note.setPadding(dp(2), 0, dp(2), dp(12));
+            sheet.addView(note);
+        }
+        if (popup.length() > 0 && options.length() > 0) {
+            TextView optionsRow = sheetRow("Extension settings",
+                    "Open the options page");
+            optionsRow.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    openExtensionPage(item, item.optString("options", ""),
+                            item.optString("name", "Extension") + " settings");
+                }
+            });
+            sheet.addView(optionsRow);
+        }
+        final boolean enabled = meta.optBoolean("enabled", false);
+        TextView toggleRow = sheetRow(enabled ? "●  Enabled" : "○  Disabled",
+                enabled ? "Tap to turn this extension off"
+                        : "Tap to turn this extension on");
+        toggleRow.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    JSONArray items = loadExtensions();
+                    for (int i = 0; i < items.length(); i++) {
+                        JSONObject current = items.optJSONObject(i);
+                        if (current != null && current.optString("id", "")
+                                .equals(meta.optString("id", ""))) {
+                            current.put("enabled", !enabled);
+                            meta.put("enabled", !enabled);
+                            item.put("enabled", !enabled);
+                        }
+                    }
+                    saveSaved("extensions", items);
+                    Tab tab = currentTab();
+                    if (!enabled) {
+                        runExtensions(tab, "document_start");
+                        runExtensions(tab);
+                    } else {
+                        removeExtensionFromPage(tab, meta.optString("id", "ext"));
+                    }
+                    Toast.makeText(MainActivity.this,
+                            meta.optString("name", "Extension")
+                                    + (!enabled ? " enabled" : " disabled"),
+                            Toast.LENGTH_SHORT).show();
+                } catch (Exception ignored) { }
+                openExtensionHome(meta);
+            }
+        });
+        sheet.addView(toggleRow);
+        TextView detailsRow = sheetRow("Details",
+                "Version, pages it runs on, and more");
+        detailsRow.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showExtensionDetails(item); }
+        });
+        sheet.addView(detailsRow);
+        if (meta.optBoolean("custom", false)) {
+            TextView deleteRow = sheetRow("Delete extension",
+                    "Remove it from FUR-B");
+            deleteRow.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    JSONArray items = loadExtensions();
+                    JSONArray next = new JSONArray();
+                    for (int i = 0; i < items.length(); i++) {
+                        JSONObject current = items.optJSONObject(i);
+                        if (current != null && current.optString("id", "")
+                                .equals(meta.optString("id", ""))) {
+                            continue;
+                        }
+                        next.put(items.opt(i));
+                    }
+                    saveSaved("extensions", next);
+                    deleteStoredExtension(meta);
+                    removeExtensionFromPage(currentTab(),
+                            meta.optString("id", "ext"));
+                    Toast.makeText(MainActivity.this, "Extension deleted",
+                            Toast.LENGTH_SHORT).show();
+                    showExtensions();
+                }
+            });
+            sheet.addView(deleteRow);
+        }
+        TextView backRow = sheetRow("‹  All extensions", null);
+        backRow.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showExtensions(); }
+        });
+        sheet.addView(backRow);
     }
 
     // chrome.* compatibility shim so uploaded Chrome/Brave extension content
@@ -4394,15 +4488,19 @@ public class MainActivity extends Activity {
                                 next.put(items.opt(i));
                             }
                             item.remove("permissions");
-                            next.put(storeExtensionFull(item));
+                            JSONObject meta = storeExtensionFull(item);
+                            next.put(meta);
                             saveSaved("extensions", next);
                             Toast.makeText(MainActivity.this,
                                     "Extension installed and enabled: "
                                             + item.optString("name", ""),
                                     Toast.LENGTH_SHORT).show();
                             Tab tab = currentTab();
-                            if (tab != null && !tab.isHome) tab.webView.reload();
-                            showExtensions();
+                            if (tab != null && !tab.isHome) {
+                                runExtensions(tab, "document_start");
+                                runExtensions(tab);
+                            }
+                            openExtensionHome(meta);
                         } catch (Exception e) {
                             Toast.makeText(MainActivity.this,
                                     "Could not install extension: "
