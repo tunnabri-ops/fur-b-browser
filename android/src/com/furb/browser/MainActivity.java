@@ -439,6 +439,7 @@ public class MainActivity extends Activity {
         forwardButton = bottomButton("›", "Forward");
         TextView homeButton = bottomButton("⌂", "Home");
         tabCountButton = bottomButton("1", "Tabs");
+        TextView extensionsButton = bottomButton("🧩", "Extensions");
         TextView menuButton = bottomButton("☰", "Menu");
 
         backButton.setOnClickListener(new View.OnClickListener() {
@@ -456,6 +457,9 @@ public class MainActivity extends Activity {
         tabCountButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showTabTray(); }
         });
+        extensionsButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showExtensionLauncher(); }
+        });
         menuButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showMenu(); }
         });
@@ -464,6 +468,7 @@ public class MainActivity extends Activity {
         bottomBar.addView(forwardButton);
         bottomBar.addView(homeButton);
         bottomBar.addView(tabCountButton);
+        bottomBar.addView(extensionsButton);
         bottomBar.addView(menuButton);
         root.addView(bottomBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1638,12 +1643,12 @@ public class MainActivity extends Activity {
                 new Runnable() {
             @Override public void run() { showSettings(); }
         });
-        addMenuRow(list, "About FUR-B", "Version 2.4.0 - Fast. Private. Beautiful.",
+        addMenuRow(list, "About FUR-B", "Version 2.5.0 - Fast. Private. Beautiful.",
                 new Runnable() {
             @Override public void run() {
                 new AlertDialog.Builder(MainActivity.this)
                         .setTitle("FUR-B")
-                        .setMessage("Version 2.4.0 - Fast. Private. Beautiful.\n\n"
+                        .setMessage("Version 2.5.0 - Fast. Private. Beautiful.\n\n"
                                 + "Tabs with groups, private tabs and split screen; "
                                 + "floating search suggestions; Brave by default plus "
                                 + "14 more search engines incl. SearXNG; custom JS/CSS "
@@ -2141,7 +2146,7 @@ public class MainActivity extends Activity {
         });
 
         sectionLabel(list, "ABOUT");
-        TextView about = sheetRow("FUR-B 2.4.0",
+        TextView about = sheetRow("FUR-B 2.5.0",
                 "Fast. Private. Beautiful. All settings and data stay on this device.");
         list.addView(about);
     }
@@ -3231,6 +3236,7 @@ public class MainActivity extends Activity {
         meta.remove("popup");
         meta.remove("options");
         meta.remove("resources");
+        meta.remove("files");
         meta.remove("manifest");
         meta.remove("permissions");
         meta.put("stored", true);
@@ -3515,7 +3521,7 @@ public class MainActivity extends Activity {
             row.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     JSONObject current = items.optJSONObject(index);
-                    if (current != null) openExtensionHome(current);
+                    if (current != null) openExtensionFull(current, "popup");
                 }
             });
             row.setOnLongClickListener(new View.OnLongClickListener() {
@@ -3560,11 +3566,9 @@ public class MainActivity extends Activity {
                     public void onClick(android.content.DialogInterface dialog, int which) {
                         String action = actions.get(which);
                         if ("popup".equals(action)) {
-                            openExtensionPage(item, item.optString("popup", ""),
-                                    item.optString("name", "Extension"));
+                            openExtensionFull(meta, "popup");
                         } else if ("options".equals(action)) {
-                            openExtensionPage(item, item.optString("options", ""),
-                                    item.optString("name", "Extension") + " options");
+                            openExtensionFull(meta, "options");
                         } else if ("toggle".equals(action)) {
                             try {
                                 meta.put("enabled", !meta.optBoolean("enabled", false));
@@ -3638,11 +3642,66 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    private WebView extensionPageWebView(JSONObject item, String html) {
+    private WebView extensionPageWebView(final JSONObject item, String html) {
+        return extensionPageWebView(item, html, "");
+    }
+
+    private WebView extensionPageWebView(final JSONObject item, String html,
+                                         String pagePath) {
         WebView webView = new WebView(this);
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        settings.setAllowFileAccess(true);
+        webView.setWebChromeClient(new WebChromeClient());
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(
+                    WebView view, WebResourceRequest request) {
+                try {
+                    Uri uri = request.getUrl();
+                    String host = uri.getHost();
+                    if ("furb-extension.local".equals(host)
+                            || (uri.getScheme() != null
+                                    && uri.getScheme().startsWith("chrome-extension"))) {
+                        String path = uri.getPath();
+                        if (path != null && path.startsWith("/")) {
+                            path = path.substring(1);
+                        }
+                        JSONObject files = item.optJSONObject("files");
+                        String content = files == null || path == null
+                                ? null : files.optString(path, null);
+                        if (content == null && files != null && path != null) {
+                            java.util.Iterator<String> keys = files.keys();
+                            while (keys.hasNext()) {
+                                String key = keys.next();
+                                if (key.endsWith("/" + path)) {
+                                    content = files.optString(key, null);
+                                    break;
+                                }
+                            }
+                        }
+                        if (content != null) {
+                            String pl = path.toLowerCase(java.util.Locale.US);
+                            String mime = pl.endsWith(".css") ? "text/css"
+                                    : pl.endsWith(".js") ? "text/javascript"
+                                    : pl.endsWith(".json") ? "application/json"
+                                    : pl.endsWith(".svg") ? "image/svg+xml"
+                                    : pl.endsWith(".html") || pl.endsWith(".htm")
+                                            ? "text/html" : "text/plain";
+                            return new WebResourceResponse(mime, "UTF-8",
+                                    new java.io.ByteArrayInputStream(
+                                            content.getBytes("UTF-8")));
+                        }
+                        return new WebResourceResponse("text/plain", "UTF-8",
+                                new java.io.ByteArrayInputStream(new byte[0]));
+                    }
+                } catch (Exception ignored) { }
+                return super.shouldInterceptRequest(view, request);
+            }
+        });
         StringBuilder page = new StringBuilder();
         JSONObject resources = item.optJSONObject("resources");
         page.append("<script>window.__furbResources=")
@@ -3661,16 +3720,128 @@ public class MainActivity extends Activity {
         } else {
             full = page.toString() + full;
         }
-        webView.loadDataWithBaseURL("https://furb-extension.local/", full,
-                "text/html", "UTF-8", null);
+        String baseUrl = "https://furb-extension.local/"
+                + (pagePath == null ? "" : pagePath);
+        webView.loadDataWithBaseURL(baseUrl, full, "text/html", "UTF-8", null);
         return webView;
     }
 
     private void openExtensionPage(JSONObject item, String html, String title) {
-        LinearLayout sheet = overlaySheet(title);
-        sheet.addView(extensionPageWebView(item, html),
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
+        openExtensionFull(item, "popup".equals(title) ? "popup" : "options");
+    }
+
+    // Extensions open full-screen, like a Chrome popup/options page,
+    // with a header for settings and close. Not a small sheet.
+    private void openExtensionFull(final JSONObject meta, String kind) {
+        final JSONObject item = getFullExtension(meta);
+        String popup = item.optString("popup", "");
+        String options = item.optString("options", "");
+        boolean useOptions = "options".equals(kind) && options.length() > 0;
+        if (!useOptions && popup.length() == 0 && options.length() > 0) {
+            useOptions = true;
+        }
+        if (popup.length() == 0 && options.length() == 0) {
+            openExtensionHome(meta);
+            return;
+        }
+        overlay.removeAllViews();
+        overlay.setBackgroundColor(Color.WHITE);
+        overlay.setVisibility(View.VISIBLE);
+        overlay.setOnClickListener(null);
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(Color.WHITE);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setBackgroundColor(CHROME_BG);
+        header.setPadding(dp(14), dp(10), dp(8), dp(10));
+        TextView title = text(item.optString("name", "Extension")
+                + (useOptions ? " · Settings" : ""), 16, Color.WHITE, true);
+        header.addView(title, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (!useOptions && options.length() > 0) {
+            TextView settingsButton = text("⚙", 20, Color.WHITE, true);
+            settingsButton.setPadding(dp(12), dp(4), dp(12), dp(4));
+            settingsButton.setContentDescription("Extension settings");
+            settingsButton.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    openExtensionFull(meta, "options");
+                }
+            });
+            header.addView(settingsButton);
+        }
+        TextView manageButton = text("☰", 18, Color.WHITE, true);
+        manageButton.setPadding(dp(12), dp(4), dp(12), dp(4));
+        manageButton.setContentDescription("Manage extension");
+        manageButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openExtensionHome(meta); }
+        });
+        header.addView(manageButton);
+        TextView closeButton = text("✕", 18, Color.WHITE, true);
+        closeButton.setPadding(dp(12), dp(4), dp(12), dp(4));
+        closeButton.setContentDescription("Close");
+        closeButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { hideOverlay(); }
+        });
+        header.addView(closeButton);
+        page.addView(header);
+
+        WebView webView = extensionPageWebView(item,
+                useOptions ? options : popup,
+                useOptions ? item.optString("optionsPath", "")
+                        : item.optString("popupPath", ""));
+        page.addView(webView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        overlay.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    // Toolbar puzzle button: tap an extension icon to open it, exactly
+    // like the Chrome/Brave toolbar.
+    private void showExtensionLauncher() {
+        JSONArray items = loadExtensions();
+        LinearLayout sheet = overlaySheet("Extensions");
+        TextView note = text("Tap an extension to open it.",
+                12, MUTED, false);
+        note.setPadding(dp(2), 0, dp(2), dp(12));
+        sheet.addView(note);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list);
+        sheet.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(320)));
+        int shown = 0;
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null || !item.optBoolean("enabled", false)) continue;
+            shown++;
+            final JSONObject meta = item;
+            String detail = item.optString("description", "");
+            TextView row = sheetRow("🧩  " + item.optString("name", "Extension"),
+                    detail.length() > 0 ? detail : "Tap to open");
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    openExtensionFull(meta, "popup");
+                }
+            });
+            list.addView(row);
+        }
+        if (shown == 0) {
+            TextView empty = text("No extensions are enabled yet.",
+                    13, MUTED, false);
+            empty.setPadding(dp(2), 0, dp(2), dp(12));
+            list.addView(empty);
+        }
+        TextView manage = sheetRow("Manage extensions",
+                "Install, enable, disable or delete");
+        manage.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showExtensions(); }
+        });
+        sheet.addView(manage);
     }
 
     // Tapping an extension enters it, like Chrome/Brave: its popup or
@@ -3681,11 +3852,13 @@ public class MainActivity extends Activity {
         String popup = item.optString("popup", "");
         String options = item.optString("options", "");
         if (popup.length() > 0) {
-            sheet.addView(extensionPageWebView(item, popup),
+            sheet.addView(extensionPageWebView(item, popup,
+                            item.optString("popupPath", "")),
                     new LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, dp(340)));
         } else if (options.length() > 0) {
-            sheet.addView(extensionPageWebView(item, options),
+            sheet.addView(extensionPageWebView(item, options,
+                            item.optString("optionsPath", "")),
                     new LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, dp(340)));
         } else {
@@ -4283,14 +4456,32 @@ public class MainActivity extends Activity {
             if (action == null) action = manifest.optJSONObject("page_action");
             if (action != null) popupPath = action.optString("default_popup", "");
             String popupHtml = inlineExtensionPage(files, base, popupPath);
-            if (popupHtml.length() > 0) item.put("popup", popupHtml);
+            if (popupHtml.length() > 0) {
+                item.put("popup", popupHtml);
+                item.put("popupPath", popupPath);
+            }
             String optionsPath = manifest.optString("options_page", "");
             JSONObject optionsUi = manifest.optJSONObject("options_ui");
             if (optionsPath.length() == 0 && optionsUi != null) {
                 optionsPath = optionsUi.optString("page", "");
             }
             String optionsHtml = inlineExtensionPage(files, base, optionsPath);
-            if (optionsHtml.length() > 0) item.put("options", optionsHtml);
+            if (optionsHtml.length() > 0) {
+                item.put("options", optionsHtml);
+                item.put("optionsPath", optionsPath);
+            }
+            // Keep the package files so popup/options pages can load
+            // their own scripts, styles and data exactly as in Chrome.
+            JSONObject storedFiles = new JSONObject();
+            long storedBytes = 0;
+            for (java.util.Map.Entry<String, String> e : files.entrySet()) {
+                String rel = e.getKey().startsWith(base)
+                        ? e.getKey().substring(base.length()) : e.getKey();
+                storedBytes += e.getValue().length();
+                if (storedBytes > 20000000) break;
+                storedFiles.put(rel, e.getValue());
+            }
+            if (storedFiles.length() > 0) item.put("files", storedFiles);
             JSONObject resources = new JSONObject();
             int resourceBytes = 0;
             for (java.util.Map.Entry<String, String> e : files.entrySet()) {
@@ -4500,7 +4691,7 @@ public class MainActivity extends Activity {
                                 runExtensions(tab, "document_start");
                                 runExtensions(tab);
                             }
-                            openExtensionHome(meta);
+                            openExtensionFull(meta, "popup");
                         } catch (Exception e) {
                             Toast.makeText(MainActivity.this,
                                     "Could not install extension: "
