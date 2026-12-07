@@ -816,6 +816,7 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 tab.url = url;
+                runExtensions(tab, "document_start");
                 tab.isHome = false;
                 updateTabUi(tab);
                 if (tab == currentTab()) {
@@ -1637,12 +1638,12 @@ public class MainActivity extends Activity {
                 new Runnable() {
             @Override public void run() { showSettings(); }
         });
-        addMenuRow(list, "About FUR-B", "Version 2.1.0 - Fast. Private. Beautiful.",
+        addMenuRow(list, "About FUR-B", "Version 2.2.0 - Fast. Private. Beautiful.",
                 new Runnable() {
             @Override public void run() {
                 new AlertDialog.Builder(MainActivity.this)
                         .setTitle("FUR-B")
-                        .setMessage("Version 2.1.0 - Fast. Private. Beautiful.\n\n"
+                        .setMessage("Version 2.2.0 - Fast. Private. Beautiful.\n\n"
                                 + "Tabs with groups, private tabs and split screen; "
                                 + "floating search suggestions; Brave by default plus "
                                 + "14 more search engines incl. SearXNG; custom JS/CSS "
@@ -1708,10 +1709,16 @@ public class MainActivity extends Activity {
                     loadInCurrentTab(url);
                 }
             });
+            final int itemIndex = i;
             row.setOnLongClickListener(new View.OnLongClickListener() {
                 @Override public boolean onLongClick(View v) {
-                    removeSaved(bookmarks ? "bookmarks" : "history", url);
-                    Toast.makeText(MainActivity.this, "Removed", Toast.LENGTH_SHORT).show();
+                    JSONArray next = new JSONArray();
+                    for (int j = 0; j < items.length(); j++) {
+                        if (j != itemIndex) next.put(items.opt(j));
+                    }
+                    saveSaved(bookmarks ? "bookmarks" : "history", next);
+                    Toast.makeText(MainActivity.this, "Removed",
+                            Toast.LENGTH_SHORT).show();
                     showSavedList(bookmarks);
                     return true;
                 }
@@ -2134,7 +2141,7 @@ public class MainActivity extends Activity {
         });
 
         sectionLabel(list, "ABOUT");
-        TextView about = sheetRow("FUR-B 2.1.0",
+        TextView about = sheetRow("FUR-B 2.2.0",
                 "Fast. Private. Beautiful. All settings and data stay on this device.");
         list.addView(about);
     }
@@ -3260,35 +3267,109 @@ public class MainActivity extends Activity {
     }
 
     private void runExtensions(Tab tab) {
+        runExtensions(tab, "document_end");
+    }
+
+    private void runExtensions(Tab tab, String phase) {
         if (tab == null || tab.isHome) return;
+        String url = tab.webView.getUrl();
         JSONArray items = loadExtensions();
         for (int i = 0; i < items.length(); i++) {
             JSONObject item = items.optJSONObject(i);
             if (item == null || !item.optBoolean("enabled", false)) continue;
-            if (!extensionMatchesUrl(item, tab.webView.getUrl())) continue;
-            String css = item.optString("css", "");
-            String js = item.optString("js", "");
-            StringBuilder code = new StringBuilder();
-            code.append("(function(){try{")
-                .append("window.__furbExt=window.__furbExt||{};")
-                .append("var __id=").append(JSONObject.quote(item.optString("id", "ext"))).append(";")
-                .append("if(window.__furbExt[__id])return;window.__furbExt[__id]=true;");
-            if (css.length() > 0) {
-                code.append("var s=document.createElement('style');")
-                    .append("s.setAttribute('data-furb-extension','")
-                    .append(item.optString("id", "ext")).append("');")
-                    .append("s.textContent=").append(JSONObject.quote(css)).append(";")
-                    .append("(document.head||document.documentElement).appendChild(s);");
+            JSONArray scripts = item.optJSONArray("scripts");
+            if (scripts == null || scripts.length() == 0) {
+                scripts = new JSONArray();
+                try {
+                    JSONObject single = new JSONObject();
+                    single.put("js", item.optString("js", ""));
+                    single.put("css", item.optString("css", ""));
+                    JSONArray m = item.optJSONArray("matches");
+                    if (m != null) single.put("matches", m);
+                    scripts.put(single);
+                } catch (Exception ignored) { }
             }
-            if (js.length() > 0) {
-                code.append(CHROME_SHIM).append("\n");
-                code.append(js).append("\n");
+            for (int j = 0; j < scripts.length(); j++) {
+                JSONObject script = scripts.optJSONObject(j);
+                if (script == null) continue;
+                String runAt = script.optString("runAt", "document_end");
+                boolean startPhase = "document_start".equals(runAt);
+                if ("document_start".equals(phase) != startPhase) continue;
+                if (!scriptMatchesUrl(script, url)) continue;
+                injectExtensionScript(tab, item, script, j);
             }
-            code.append("}catch(e){}})();");
-            try {
-                tab.webView.evaluateJavascript(code.toString(), null);
-            } catch (Exception ignored) { }
         }
+    }
+
+    private boolean scriptMatchesUrl(JSONObject script, String url) {
+        JSONArray matches = script.optJSONArray("matches");
+        if (matches != null && matches.length() > 0) {
+            boolean any = false;
+            for (int i = 0; i < matches.length(); i++) {
+                if (matchPatternMatches(matches.optString(i, ""), url)) any = true;
+            }
+            if (!any) return false;
+        }
+        JSONArray excludes = script.optJSONArray("excludeMatches");
+        if (excludes != null) {
+            for (int i = 0; i < excludes.length(); i++) {
+                if (matchPatternMatches(excludes.optString(i, ""), url)) return false;
+            }
+        }
+        return true;
+    }
+
+    private void injectExtensionScript(Tab tab, JSONObject item,
+                                       JSONObject script, int scriptIndex) {
+        String css = script.optString("css", "");
+        String js = script.optString("js", "");
+        if (css.length() == 0 && js.length() == 0) return;
+        String extId = item.optString("id", "ext");
+        StringBuilder code = new StringBuilder();
+        code.append("(function(){try{")
+            .append("window.__furbExt=window.__furbExt||{};")
+            .append("var __id=").append(JSONObject.quote(extId + "#" + scriptIndex)).append(";")
+            .append("if(window.__furbExt[__id])return;window.__furbExt[__id]=true;");
+        JSONObject resources = item.optJSONObject("resources");
+        if (resources != null && resources.length() > 0) {
+            code.append("window.__furbResources=Object.assign(window.__furbResources||{},")
+                .append(resources.toString()).append(");");
+        }
+        String manifestJson = item.optString("manifest", "");
+        if (manifestJson.length() > 0) {
+            code.append("window.__furbManifest=").append(manifestJson).append(";");
+        }
+        if (css.length() > 0) {
+            code.append("var s=document.createElement('style');")
+                .append("s.setAttribute('data-furb-extension',")
+                .append(JSONObject.quote(extId)).append(");")
+                .append("s.textContent=").append(JSONObject.quote(css)).append(";")
+                .append("(document.head||document.documentElement).appendChild(s);");
+        }
+        if (js.length() > 0) {
+            code.append(CHROME_SHIM).append("\n");
+            // Content scripts run in an isolated scope in Chrome; wrap so
+            // top-level names do not clash with the page or other extensions.
+            code.append("(function(){\n").append(js).append("\n})();\n");
+        }
+        code.append("}catch(e){console.error('FUR-B extension error',e);}})();");
+        try {
+            tab.webView.evaluateJavascript(code.toString(), null);
+        } catch (Exception ignored) { }
+    }
+
+    private void removeExtensionFromPage(Tab tab, String extId) {
+        if (tab == null || tab.isHome) return;
+        String code = "(function(){try{"
+                + "document.querySelectorAll('style[data-furb-extension=\""
+                + extId + "\"]').forEach(function(s){s.remove();});"
+                + "if(window.__furbExt){Object.keys(window.__furbExt).forEach(function(k){"
+                + "if(k.indexOf(" + JSONObject.quote(extId + "#") + ")===0)"
+                + "delete window.__furbExt[k];});}"
+                + "}catch(e){}})();";
+        try {
+            tab.webView.evaluateJavascript(code, null);
+        } catch (Exception ignored) { }
     }
 
     private void showExtensions() {
@@ -3297,7 +3378,7 @@ public class MainActivity extends Activity {
         TextView note = text("Install extensions like Chrome or Brave: upload a "
                 + ".crx, .zip, .js or .css file, add from a URL, use the gallery, "
                 + "or write your own code. Tap to enable or disable. "
-                + "Long-press a custom extension to delete it.",
+                + "Long-press an extension for popup, options, details or delete.",
                 12, MUTED, false);
         note.setPadding(dp(2), 0, dp(2), dp(12));
         sheet.addView(note);
@@ -3355,6 +3436,9 @@ public class MainActivity extends Activity {
             String label = (enabled ? "●  " : "○  ") + item.optString("name", "Extension")
                     + (custom ? "  (Custom)" : "");
             String detail = item.optString("description", "")
+                    + (item.optString("version", "").length() > 0
+                            ? " · v" + item.optString("version", "") : "")
+                    + (item.optString("popup", "").length() > 0 ? " · Popup" : "")
                     + (enabled ? " · On" : " · Off");
             TextView row = sheetRow(label, detail);
             row.setOnClickListener(new View.OnClickListener() {
@@ -3369,7 +3453,13 @@ public class MainActivity extends Activity {
                                             ? " enabled" : " disabled"),
                                     Toast.LENGTH_SHORT).show();
                             Tab tab = currentTab();
-                            if (tab != null && !tab.isHome) tab.webView.reload();
+                            if (current.optBoolean("enabled", false)) {
+                                runExtensions(tab, "document_start");
+                                runExtensions(tab);
+                            } else {
+                                removeExtensionFromPage(tab,
+                                        current.optString("id", "ext"));
+                            }
                         }
                     } catch (Exception ignored) { }
                     showExtensions();
@@ -3378,20 +3468,7 @@ public class MainActivity extends Activity {
             row.setOnLongClickListener(new View.OnLongClickListener() {
                 @Override public boolean onLongClick(View v) {
                     JSONObject current = items.optJSONObject(index);
-                    if (current != null && current.optBoolean("custom", false)) {
-                        JSONArray next = new JSONArray();
-                        for (int j = 0; j < items.length(); j++) {
-                            if (j != index) next.put(items.opt(j));
-                        }
-                        saveSaved("extensions", next);
-                        Toast.makeText(MainActivity.this, "Extension deleted",
-                                Toast.LENGTH_SHORT).show();
-                        showExtensions();
-                        return true;
-                    }
-                    Toast.makeText(MainActivity.this,
-                            "Built-in extensions can be turned off, not deleted",
-                            Toast.LENGTH_SHORT).show();
+                    if (current != null) showExtensionOptions(items, index, current);
                     return true;
                 }
             });
@@ -3400,33 +3477,190 @@ public class MainActivity extends Activity {
     }
 
 
-    // Minimal chrome.* shim so uploaded Chrome/Brave extension content
+
+    private void showExtensionOptions(final JSONArray items, final int index,
+                                      final JSONObject item) {
+        java.util.List<String> labels = new java.util.ArrayList<String>();
+        final java.util.List<String> actions = new java.util.ArrayList<String>();
+        if (item.optString("popup", "").length() > 0) {
+            labels.add("Open popup");
+            actions.add("popup");
+        }
+        if (item.optString("options", "").length() > 0) {
+            labels.add("Open options");
+            actions.add("options");
+        }
+        labels.add(item.optBoolean("enabled", false) ? "Disable" : "Enable");
+        actions.add("toggle");
+        labels.add("Details");
+        actions.add("details");
+        if (item.optBoolean("custom", false)) {
+            labels.add("Delete extension");
+            actions.add("delete");
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(item.optString("name", "Extension"))
+                .setItems(labels.toArray(new String[0]),
+                        new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        String action = actions.get(which);
+                        if ("popup".equals(action)) {
+                            openExtensionPage(item, item.optString("popup", ""),
+                                    item.optString("name", "Extension"));
+                        } else if ("options".equals(action)) {
+                            openExtensionPage(item, item.optString("options", ""),
+                                    item.optString("name", "Extension") + " options");
+                        } else if ("toggle".equals(action)) {
+                            try {
+                                item.put("enabled", !item.optBoolean("enabled", false));
+                                saveSaved("extensions", items);
+                                Tab tab = currentTab();
+                                if (item.optBoolean("enabled", false)) {
+                                    runExtensions(tab, "document_start");
+                                    runExtensions(tab);
+                                } else {
+                                    removeExtensionFromPage(tab,
+                                            item.optString("id", "ext"));
+                                }
+                            } catch (Exception ignored) { }
+                            showExtensions();
+                        } else if ("details".equals(action)) {
+                            showExtensionDetails(item);
+                        } else if ("delete".equals(action)) {
+                            JSONArray next = new JSONArray();
+                            for (int j = 0; j < items.length(); j++) {
+                                if (j != index) next.put(items.opt(j));
+                            }
+                            saveSaved("extensions", next);
+                            removeExtensionFromPage(currentTab(),
+                                    item.optString("id", "ext"));
+                            Toast.makeText(MainActivity.this, "Extension deleted",
+                                    Toast.LENGTH_SHORT).show();
+                            showExtensions();
+                        }
+                    }
+                })
+                .show();
+    }
+
+    private void showExtensionDetails(JSONObject item) {
+        StringBuilder message = new StringBuilder();
+        message.append(item.optString("description", ""));
+        if (item.optString("version", "").length() > 0) {
+            message.append("\n\nVersion: ").append(item.optString("version", ""));
+        }
+        message.append("\nType: ").append(item.optBoolean("custom", false)
+                ? "Custom (" + item.optString("source", "code") + ")" : "Built-in");
+        message.append("\nStatus: ").append(item.optBoolean("enabled", false)
+                ? "Enabled" : "Disabled");
+        JSONArray scripts = item.optJSONArray("scripts");
+        message.append("\nContent scripts: ")
+                .append(scripts == null ? 1 : scripts.length());
+        if (scripts != null) {
+            for (int i = 0; i < scripts.length(); i++) {
+                JSONObject script = scripts.optJSONObject(i);
+                if (script == null) continue;
+                JSONArray matches = script.optJSONArray("matches");
+                message.append("\n• Runs on: ");
+                if (matches == null || matches.length() == 0) {
+                    message.append("all pages");
+                } else {
+                    for (int j = 0; j < matches.length(); j++) {
+                        if (j > 0) message.append(", ");
+                        message.append(matches.optString(j));
+                    }
+                }
+                message.append(" (").append(script.optString("runAt", "document_end"))
+                        .append(")");
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(item.optString("name", "Extension"))
+                .setMessage(message.toString())
+                .setPositiveButton("OK", null)
+                .show();
+    }
+
+    private void openExtensionPage(JSONObject item, String html, String title) {
+        LinearLayout sheet = overlaySheet(title);
+        WebView webView = new WebView(this);
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        StringBuilder page = new StringBuilder();
+        JSONObject resources = item.optJSONObject("resources");
+        page.append("<script>window.__furbResources=")
+                .append(resources == null ? "{}" : resources.toString())
+                .append(";");
+        String manifestJson = item.optString("manifest", "");
+        if (manifestJson.length() > 0) {
+            page.append("window.__furbManifest=").append(manifestJson).append(";");
+        }
+        page.append("</script><script>").append(CHROME_SHIM).append("</script>");
+        String full = html;
+        int headEnd = full.toLowerCase(java.util.Locale.US).indexOf("</head>");
+        if (headEnd >= 0) {
+            full = full.substring(0, headEnd) + page.toString()
+                    + full.substring(headEnd);
+        } else {
+            full = page.toString() + full;
+        }
+        webView.loadDataWithBaseURL("https://furb-extension.local/", full,
+                "text/html", "UTF-8", null);
+        sheet.addView(webView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
+    }
+
+    // chrome.* compatibility shim so uploaded Chrome/Brave extension content
     // scripts that use storage/runtime do not crash on the page.
     private static final String CHROME_SHIM =
-            "(function(){if(window.__furbChromeShim)return;window.__furbChromeShim=true;"
-            + "var store={get:function(k,cb){var o={};try{if(typeof k==='string'){"
-            + "var v=localStorage.getItem('furb-ext-'+k);if(v!==null)o[k]=JSON.parse(v);}"
-            + "else if(Array.isArray(k)){k.forEach(function(x){var v=localStorage.getItem('furb-ext-'+x);"
-            + "if(v!==null)o[x]=JSON.parse(v);});}else if(k&&typeof k==='object'){"
-            + "Object.keys(k).forEach(function(x){var v=localStorage.getItem('furb-ext-'+x);"
-            + "o[x]=v!==null?JSON.parse(v):k[x];});}}catch(e){}if(cb)cb(o);return Promise.resolve(o);},"
-            + "set:function(o,cb){try{Object.keys(o||{}).forEach(function(x){"
-            + "localStorage.setItem('furb-ext-'+x,JSON.stringify(o[x]));});}catch(e){}"
-            + "if(cb)cb();return Promise.resolve();},"
-            + "remove:function(k,cb){try{(Array.isArray(k)?k:[k]).forEach(function(x){"
-            + "localStorage.removeItem('furb-ext-'+x);});}catch(e){}if(cb)cb();return Promise.resolve();},"
-            + "clear:function(cb){if(cb)cb();return Promise.resolve();}};"
-            + "var api={storage:{local:store,sync:store,session:store,"
-            + "onChanged:{addListener:function(){}}},"
-            + "runtime:{id:'furb-extension',getURL:function(p){return p||'';},"
-            + "getManifest:function(){return{};},sendMessage:function(){return Promise.resolve();},"
-            + "onMessage:{addListener:function(){}},onInstalled:{addListener:function(){}}},"
-            + "i18n:{getMessage:function(){return '';}},"
-            + "extension:{getURL:function(p){return p||'';}}};"
-            + "try{if(!window.chrome)window.chrome=api;"
-            + "else{window.chrome.storage=window.chrome.storage||api.storage;"
-            + "window.chrome.runtime=window.chrome.runtime||api.runtime;}}catch(e){}"
-            + "try{if(!window.browser)window.browser=api;}catch(e){}})();";
+            "(function(){if(window.__furbChromeShim)return;window.__furbChromeShim=true;\nfunction ev(){return{addListener:function(){}"
+            + ",removeListener:function(){},hasListener:function(){return false;}};}\nfunction storeArea(){return{\n get:function(k,"
+            + "cb){var o={};try{\n  if(typeof k==='string'){var v=localStorage.getItem('furb-ext-'+k);if(v!==null)o[k]=JSON.parse(v);"
+            + "}\n  else if(Array.isArray(k)){k.forEach(function(x){var v=localStorage.getItem('furb-ext-'+x);if(v!==null)o[x]=JSON.parse(v);"
+            + "});}\n  else if(k&&typeof k==='object'){Object.keys(k).forEach(function(x){var v=localStorage.getItem('furb-ext-'+x);"
+            + "o[x]=v!==null?JSON.parse(v):k[x];});}\n  else if(k===null){for(var i=0;i<localStorage.length;i++){var key=localStorage.key(i);"
+            + "\n   if(key&&key.indexOf('furb-ext-')===0){try{o[key.slice(9)]=JSON.parse(localStorage.getItem(key));}catch(e){}"
+            + "}}}\n }catch(e){} if(cb)cb(o); return Promise.resolve(o);},\n set:function(o,cb){var changes={};try{Object.keys(o||{}"
+            + ").forEach(function(x){\n   var old=localStorage.getItem('furb-ext-'+x);\n   changes[x]={oldValue:old!==null?JSON.parse(old):undefined,"
+            + "newValue:o[x]};\n   localStorage.setItem('furb-ext-'+x,JSON.stringify(o[x]));});}catch(e){}\n  try{(window.__furbStorageListeners||[]).forEach(function(f){f(changes,"
+            + "'local');});}catch(e){}\n  if(cb)cb(); return Promise.resolve();},\n remove:function(k,cb){try{(Array.isArray(k)?k:[k]).forEach(function(x){localStorage.removeItem('furb-ext-'+x);"
+            + "});}catch(e){}\n  if(cb)cb(); return Promise.resolve();},\n clear:function(cb){try{var keys=[];for(var i=0;i<localStorage.length;"
+            + "i++){var key=localStorage.key(i);\n   if(key&&key.indexOf('furb-ext-')===0)keys.push(key);}keys.forEach(function(x){localStorage.removeItem(x);"
+            + "});}catch(e){}\n  if(cb)cb(); return Promise.resolve();},\n getBytesInUse:function(k,cb){if(cb)cb(0);return Promise.resolve(0);"
+            + "}\n};}\nvar local=storeArea(), sync=storeArea(), session=storeArea();\nfunction port(){return{name:'',postMessage:function(){}"
+            + ",disconnect:function(){},\n onMessage:ev(),onDisconnect:ev()};}\nvar api={\n storage:{local:local,sync:sync,session:session,"
+            + "managed:local,\n  onChanged:{addListener:function(f){window.__furbStorageListeners=window.__furbStorageListeners||[];"
+            + "\n   window.__furbStorageListeners.push(f);},removeListener:function(){}}},\n runtime:{id:'furb-extension',lastError:undefined,"
+            + "\n  getURL:function(path){try{var r=window.__furbResources||{};\n   if(r[path])return r[path];\n   var clean=String(path||'').replace(/^\\//,"
+            + "'');\n   if(r[clean])return r[clean];}catch(e){}\n   return 'data:text/plain,';},\n  getManifest:function(){return window.__furbManifest||{}"
+            + ";},\n  sendMessage:function(){var cb=arguments[arguments.length-1];\n   if(typeof cb==='function')cb(undefined);"
+            + " return Promise.resolve(undefined);},\n  connect:function(){return port();},\n  onMessage:ev(),onConnect:ev(),onInstalled:ev(),"
+            + "onStartup:ev(),\n  getPlatformInfo:function(cb){var info={os:'android',arch:'arm',nacl_arch:'arm'};\n   if(cb)cb(info);"
+            + " return Promise.resolve(info);},\n  reload:function(){location.reload();},\n  openOptionsPage:function(){return Promise.resolve();"
+            + "}},\n i18n:{getMessage:function(){return '';},getUILanguage:function(){return navigator.language||'en';}},\n extension:{getURL:function(path){return api.runtime.getURL(path);"
+            + "},\n  getViews:function(){return[];},isAllowedIncognitoAccess:function(cb){if(cb)cb(false);}},\n tabs:{query:function(q,"
+            + "cb){var tabs=[{id:1,active:true,url:location.href,title:document.title}];\n   if(cb)cb(tabs); return Promise.resolve(tabs);"
+            + "},\n  getCurrent:function(cb){var t={id:1,active:true,url:location.href,title:document.title};\n   if(cb)cb(t); return Promise.resolve(t);"
+            + "},\n  sendMessage:function(){return Promise.resolve(undefined);},\n  create:function(o,cb){if(o&&o.url)window.open(o.url,"
+            + "'_blank'); if(cb)cb({id:2});\n   return Promise.resolve({id:2});},\n  update:function(){return Promise.resolve({}"
+            + ");},\n  onUpdated:ev(),onActivated:ev(),onCreated:ev(),onRemoved:ev()},\n windows:{getCurrent:function(cb){var w={id:1,"
+            + "focused:true};if(cb)cb(w);return Promise.resolve(w);},\n  onFocusChanged:ev()},\n action:{setBadgeText:function(){return Promise.resolve();"
+            + "},\n  setBadgeBackgroundColor:function(){return Promise.resolve();},\n  setTitle:function(){return Promise.resolve();"
+            + "},onClicked:ev()},\n scripting:{executeScript:function(){return Promise.resolve([]);},\n  insertCSS:function(){return Promise.resolve();"
+            + "},\n  removeCSS:function(){return Promise.resolve();}},\n alarms:{create:function(){},clear:function(cb){if(cb)cb(true);"
+            + "return Promise.resolve(true);},\n  get:function(n,cb){if(cb)cb(undefined);return Promise.resolve(undefined);},onAlarm:ev()}"
+            + ",\n notifications:{create:function(){return Promise.resolve('');},clear:function(){return Promise.resolve(true);"
+            + "},\n  onClicked:ev()},\n contextMenus:{create:function(){},removeAll:function(cb){if(cb)cb();},onClicked:ev()},\n cookies:{getAll:function(q,"
+            + "cb){if(cb)cb([]);return Promise.resolve([]);},\n  get:function(q,cb){if(cb)cb(null);return Promise.resolve(null);"
+            + "},onChanged:ev()},\n history:{search:function(q,cb){if(cb)cb([]);return Promise.resolve([]);}},\n bookmarks:{getTree:function(cb){if(cb)cb([]);"
+            + "return Promise.resolve([]);}},\n downloads:{download:function(o,cb){if(o&&o.url)window.open(o.url,'_blank');\n  if(cb)cb(1);"
+            + "return Promise.resolve(1);},onChanged:ev()},\n webNavigation:{onCompleted:ev(),onHistoryStateUpdated:ev()},\n permissions:{contains:function(q,"
+            + "cb){if(cb)cb(true);return Promise.resolve(true);},\n  request:function(q,cb){if(cb)cb(true);return Promise.resolve(true);"
+            + "}}\n};\napi.browserAction=api.action; api.pageAction=api.action;\ntry{if(!window.chrome)window.chrome=api;\n else{['storage',"
+            + "'runtime','i18n','tabs','action','scripting'].forEach(function(k){\n  if(!window.chrome[k])window.chrome[k]=api[k];"
+            + "});}}catch(e){}\ntry{if(!window.browser)window.browser=api;}catch(e){}\n})();";
 
     private boolean extensionMatchesUrl(JSONObject item, String url) {
         JSONArray matches = item.optJSONArray("matches");
@@ -3441,6 +3675,14 @@ public class MainActivity extends Activity {
     private boolean matchPatternMatches(String pattern, String url) {
         if (pattern == null || pattern.length() == 0) return false;
         if ("<all_urls>".equals(pattern)) return true;
+        if (url == null) return false;
+        // Chrome rule: *://*.example.com/* also matches example.com itself.
+        int schemeEnd = pattern.indexOf("://*.");
+        if (schemeEnd >= 0) {
+            String bare = pattern.substring(0, schemeEnd + 3)
+                    + pattern.substring(schemeEnd + 5);
+            if (matchPatternMatches(bare, url)) return true;
+        }
         try {
             String regex = "^";
             for (int i = 0; i < pattern.length(); i++) {
@@ -3570,6 +3812,9 @@ public class MainActivity extends Activity {
         }
         String text = new String(data, "UTF-8");
         if (text.length() > 1000000) throw new Exception("code is too large");
+        if (text.contains("==UserScript==")) {
+            return parseUserscript(fileName, text);
+        }
         String name = fileName.replaceAll("\\.(js|css|txt)$", "")
                 .replaceAll("[-_]+", " ").trim();
         if (name.length() == 0) name = "Custom Extension";
@@ -3579,6 +3824,53 @@ public class MainActivity extends Activity {
                 lower.endsWith(".css") ? text : "");
         item.put("custom", true);
         item.put("source", "file");
+        return item;
+    }
+
+
+    private JSONObject parseUserscript(String fileName, String text)
+            throws Exception {
+        String name = "";
+        String description = "";
+        String version = "";
+        String runAt = "document_end";
+        JSONArray matches = new JSONArray();
+        String[] lines = text.split("\n");
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            if (line.contains("==/UserScript==")) break;
+            if (!line.startsWith("//")) continue;
+            String body = line.substring(2).trim();
+            if (!body.startsWith("@")) continue;
+            int space = body.indexOf(' ');
+            if (space < 0) continue;
+            String key = body.substring(1, space).trim();
+            String value = body.substring(space + 1).trim();
+            if ("name".equals(key) && name.length() == 0) name = value;
+            else if ("description".equals(key)) description = value;
+            else if ("version".equals(key)) version = value;
+            else if ("match".equals(key) || "include".equals(key)) {
+                matches.put(value.contains("://") ? value : "*://" + value);
+            } else if ("run-at".equals(key)) {
+                runAt = value.replace('-', '_');
+            }
+        }
+        if (name.length() == 0) name = fileName.replaceAll("\\.user\\.js$", "");
+        JSONObject item = extensionJson("custom-" + System.currentTimeMillis(),
+                name, description.length() > 0 ? description
+                        : "Userscript installed from file: " + fileName,
+                true, text, "");
+        item.put("custom", true);
+        item.put("source", "userscript");
+        item.put("version", version);
+        JSONArray scripts = new JSONArray();
+        JSONObject script = new JSONObject();
+        script.put("js", text);
+        script.put("css", "");
+        script.put("runAt", runAt);
+        if (matches.length() > 0) script.put("matches", matches);
+        scripts.put(script);
+        item.put("scripts", scripts);
         return item;
     }
 
@@ -3601,7 +3893,9 @@ public class MainActivity extends Activity {
             while (path.startsWith("./")) path = path.substring(2);
             String pl = path.toLowerCase(java.util.Locale.US);
             if (entry.isDirectory() || !(pl.endsWith(".js") || pl.endsWith(".css")
-                    || pl.endsWith(".json"))) {
+                    || pl.endsWith(".json") || pl.endsWith(".html")
+                    || pl.endsWith(".htm") || pl.endsWith(".svg")
+                    || pl.endsWith(".txt"))) {
                 continue;
             }
             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
@@ -3639,18 +3933,36 @@ public class MainActivity extends Activity {
         StringBuilder js = new StringBuilder();
         StringBuilder css = new StringBuilder();
         JSONArray matches = new JSONArray();
+        JSONArray scriptsArray = new JSONArray();
         if (manifest != null) {
             JSONArray scripts = manifest.optJSONArray("content_scripts");
             if (scripts != null) {
                 for (int i = 0; i < scripts.length(); i++) {
                     JSONObject script = scripts.optJSONObject(i);
                     if (script == null) continue;
+                    StringBuilder entryJs = new StringBuilder();
+                    StringBuilder entryCss = new StringBuilder();
+                    appendExtensionFiles(files, base, script.optJSONArray("js"), entryJs);
+                    appendExtensionFiles(files, base, script.optJSONArray("css"), entryCss);
+                    if (entryJs.length() == 0 && entryCss.length() == 0) continue;
+                    JSONObject scriptEntry = new JSONObject();
+                    scriptEntry.put("js", entryJs.toString());
+                    scriptEntry.put("css", entryCss.toString());
+                    String runAt = script.optString("run_at", "document_idle");
+                    scriptEntry.put("runAt", "document_start".equals(runAt)
+                            ? "document_start" : "document_end");
                     JSONArray m = script.optJSONArray("matches");
-                    if (m != null) {
+                    if (m != null && m.length() > 0) {
+                        scriptEntry.put("matches", m);
                         for (int j = 0; j < m.length(); j++) matches.put(m.optString(j));
                     }
-                    appendExtensionFiles(files, base, script.optJSONArray("js"), js);
-                    appendExtensionFiles(files, base, script.optJSONArray("css"), css);
+                    JSONArray excludes = script.optJSONArray("exclude_matches");
+                    if (excludes != null && excludes.length() > 0) {
+                        scriptEntry.put("excludeMatches", excludes);
+                    }
+                    scriptsArray.put(scriptEntry);
+                    js.append(entryJs);
+                    css.append(entryCss);
                 }
             }
         }
@@ -3666,6 +3978,13 @@ public class MainActivity extends Activity {
                 }
                 if (pl.endsWith(".js")) js.append(e.getValue()).append("\n");
                 else if (pl.endsWith(".css")) css.append(e.getValue()).append("\n");
+            }
+            if (js.length() > 0 || css.length() > 0) {
+                JSONObject fallbackEntry = new JSONObject();
+                fallbackEntry.put("js", js.toString());
+                fallbackEntry.put("css", css.toString());
+                fallbackEntry.put("runAt", "document_end");
+                scriptsArray.put(fallbackEntry);
             }
         }
         if (js.length() == 0 && css.length() == 0) return null;
@@ -3691,6 +4010,44 @@ public class MainActivity extends Activity {
         item.put("source", "file");
         item.put("version", version);
         if (matches.length() > 0) item.put("matches", matches);
+        if (scriptsArray.length() > 0) item.put("scripts", scriptsArray);
+        if (manifest != null) {
+            item.put("manifest", manifest.toString());
+            String popupPath = "";
+            JSONObject action = manifest.optJSONObject("action");
+            if (action == null) action = manifest.optJSONObject("browser_action");
+            if (action == null) action = manifest.optJSONObject("page_action");
+            if (action != null) popupPath = action.optString("default_popup", "");
+            String popupHtml = inlineExtensionPage(files, base, popupPath);
+            if (popupHtml.length() > 0) item.put("popup", popupHtml);
+            String optionsPath = manifest.optString("options_page", "");
+            JSONObject optionsUi = manifest.optJSONObject("options_ui");
+            if (optionsPath.length() == 0 && optionsUi != null) {
+                optionsPath = optionsUi.optString("page", "");
+            }
+            String optionsHtml = inlineExtensionPage(files, base, optionsPath);
+            if (optionsHtml.length() > 0) item.put("options", optionsHtml);
+            JSONObject resources = new JSONObject();
+            int resourceBytes = 0;
+            for (java.util.Map.Entry<String, String> e : files.entrySet()) {
+                String path = e.getKey();
+                String rel = path.startsWith(base) ? path.substring(base.length()) : path;
+                String pl = rel.toLowerCase(java.util.Locale.US);
+                if (!(pl.endsWith(".html") || pl.endsWith(".css")
+                        || pl.endsWith(".js") || pl.endsWith(".json")
+                        || pl.endsWith(".svg") || pl.endsWith(".txt"))) continue;
+                if (e.getValue().length() > 200000) continue;
+                resourceBytes += e.getValue().length();
+                if (resourceBytes > 600000) break;
+                String mime = pl.endsWith(".css") ? "text/css"
+                        : pl.endsWith(".js") ? "text/javascript"
+                        : pl.endsWith(".json") ? "application/json"
+                        : pl.endsWith(".svg") ? "image/svg+xml" : "text/html";
+                resources.put(rel, "data:" + mime + ";charset=utf-8,"
+                        + android.net.Uri.encode(e.getValue()));
+            }
+            if (resources.length() > 0) item.put("resources", resources);
+        }
         JSONArray permissions = new JSONArray();
         if (manifest != null) {
             JSONArray perms = manifest.optJSONArray("permissions");
@@ -3708,6 +4065,70 @@ public class MainActivity extends Activity {
         }
         item.put("permissions", permissions);
         return item;
+    }
+
+
+    private String inlineExtensionPage(java.util.Map<String, String> files,
+                                       String base, String pagePath) {
+        if (pagePath == null || pagePath.length() == 0) return "";
+        String path = pagePath.replace('\\', '/');
+        while (path.startsWith("./")) path = path.substring(2);
+        String html = files.get(base + path);
+        if (html == null) html = files.get(path);
+        if (html == null) {
+            for (java.util.Map.Entry<String, String> e : files.entrySet()) {
+                if (e.getKey().endsWith("/" + path)) { html = e.getValue(); break; }
+            }
+        }
+        if (html == null || html.length() > 400000) return "";
+        String pageDir = path.contains("/")
+                ? path.substring(0, path.lastIndexOf('/') + 1) : "";
+        // Inline linked stylesheets and scripts from the same package so
+        // the popup/options page works without a chrome-extension:// host.
+        java.util.regex.Pattern linkPattern = java.util.regex.Pattern.compile(
+                "<link[^>]*href=[\"']([^\"']+\\.css)[\"'][^>]*>",
+                java.util.regex.Pattern.CASE_INSENSITIVE);
+        java.util.regex.Matcher linkMatcher = linkPattern.matcher(html);
+        StringBuffer linked = new StringBuffer();
+        while (linkMatcher.find()) {
+            String css = extensionFileContent(files, base, pageDir, linkMatcher.group(1));
+            linkMatcher.appendReplacement(linked,
+                    java.util.regex.Matcher.quoteReplacement(
+                            css == null ? "" : "<style>" + css + "</style>"));
+        }
+        linkMatcher.appendTail(linked);
+        html = linked.toString();
+        java.util.regex.Pattern scriptPattern = java.util.regex.Pattern.compile(
+                "<script[^>]*src=[\"']([^\"']+)[\"'][^>]*>\\s*</script>",
+                java.util.regex.Pattern.CASE_INSENSITIVE);
+        java.util.regex.Matcher scriptMatcher = scriptPattern.matcher(html);
+        StringBuffer scripted = new StringBuffer();
+        while (scriptMatcher.find()) {
+            String js = extensionFileContent(files, base, pageDir, scriptMatcher.group(1));
+            scriptMatcher.appendReplacement(scripted,
+                    java.util.regex.Matcher.quoteReplacement(
+                            js == null ? "" : "<script>" + js + "</" + "script>"));
+        }
+        scriptMatcher.appendTail(scripted);
+        return scripted.toString();
+    }
+
+    private String extensionFileContent(java.util.Map<String, String> files,
+                                        String base, String pageDir, String ref) {
+        if (ref == null) return null;
+        String clean = ref.replace('\\', '/');
+        while (clean.startsWith("./")) clean = clean.substring(2);
+        if (clean.startsWith("/")) clean = clean.substring(1);
+        String[] candidates = {base + pageDir + clean, base + clean, clean,
+                pageDir + clean};
+        for (String candidate : candidates) {
+            String content = files.get(candidate);
+            if (content != null) return content;
+        }
+        for (java.util.Map.Entry<String, String> e : files.entrySet()) {
+            if (e.getKey().endsWith("/" + clean)) return e.getValue();
+        }
+        return null;
     }
 
     private void appendExtensionFiles(java.util.Map<String, String> files,
