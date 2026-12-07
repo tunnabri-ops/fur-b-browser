@@ -1038,6 +1038,8 @@ public class MainActivity extends Activity {
             scroll.setBackgroundColor(PRIVATE_BG);
         } else if (wallpaper != null) {
             scroll.setBackground(new BitmapDrawable(getResources(), wallpaper));
+        } else if (themeWallpaper() != null) {
+            scroll.setBackground(themeWallpaper());
         } else {
             scroll.setBackground(new GradientDrawable(
                     GradientDrawable.Orientation.TOP_BOTTOM,
@@ -1643,12 +1645,12 @@ public class MainActivity extends Activity {
                 new Runnable() {
             @Override public void run() { showSettings(); }
         });
-        addMenuRow(list, "About FUR-B", "Version 2.5.0 - Fast. Private. Beautiful.",
+        addMenuRow(list, "About FUR-B", "Version 2.6.0 - Fast. Private. Beautiful.",
                 new Runnable() {
             @Override public void run() {
                 new AlertDialog.Builder(MainActivity.this)
                         .setTitle("FUR-B")
-                        .setMessage("Version 2.5.0 - Fast. Private. Beautiful.\n\n"
+                        .setMessage("Version 2.6.0 - Fast. Private. Beautiful.\n\n"
                                 + "Tabs with groups, private tabs and split screen; "
                                 + "floating search suggestions; Brave by default plus "
                                 + "14 more search engines incl. SearXNG; custom JS/CSS "
@@ -2146,7 +2148,7 @@ public class MainActivity extends Activity {
         });
 
         sectionLabel(list, "ABOUT");
-        TextView about = sheetRow("FUR-B 2.5.0",
+        TextView about = sheetRow("FUR-B 2.6.0",
                 "Fast. Private. Beautiful. All settings and data stay on this device.");
         list.addView(about);
     }
@@ -3686,14 +3688,30 @@ public class MainActivity extends Activity {
                         if (content != null) {
                             String pl = path.toLowerCase(java.util.Locale.US);
                             String mime = pl.endsWith(".css") ? "text/css"
-                                    : pl.endsWith(".js") ? "text/javascript"
-                                    : pl.endsWith(".json") ? "application/json"
+                                    : pl.endsWith(".js") || pl.endsWith(".mjs")
+                                            ? "text/javascript"
+                                    : pl.endsWith(".json") || pl.endsWith(".map")
+                                            ? "application/json"
                                     : pl.endsWith(".svg") ? "image/svg+xml"
+                                    : pl.endsWith(".png") ? "image/png"
+                                    : pl.endsWith(".jpg") || pl.endsWith(".jpeg")
+                                            ? "image/jpeg"
+                                    : pl.endsWith(".gif") ? "image/gif"
+                                    : pl.endsWith(".webp") ? "image/webp"
+                                    : pl.endsWith(".ico") ? "image/x-icon"
+                                    : pl.endsWith(".woff2") ? "font/woff2"
+                                    : pl.endsWith(".woff") ? "font/woff"
+                                    : pl.endsWith(".ttf") ? "font/ttf"
+                                    : pl.endsWith(".wasm") ? "application/wasm"
                                     : pl.endsWith(".html") || pl.endsWith(".htm")
                                             ? "text/html" : "text/plain";
+                            byte[] body = content.startsWith("base64:")
+                                    ? android.util.Base64.decode(
+                                            content.substring(7),
+                                            android.util.Base64.NO_WRAP)
+                                    : content.getBytes("UTF-8");
                             return new WebResourceResponse(mime, "UTF-8",
-                                    new java.io.ByteArrayInputStream(
-                                            content.getBytes("UTF-8")));
+                                    new java.io.ByteArrayInputStream(body));
                         }
                         return new WebResourceResponse("text/plain", "UTF-8",
                                 new java.io.ByteArrayInputStream(new byte[0]));
@@ -3712,7 +3730,29 @@ public class MainActivity extends Activity {
             page.append("window.__furbManifest=").append(manifestJson).append(";");
         }
         page.append("</script><script>").append(CHROME_SHIM).append("</script>");
+        page.append("<script>(function(){window.__furbErrors=[];"
+                + "window.addEventListener('error',function(e){"
+                + "window.__furbErrors.push(String(e.message||e.type||'error'));});"
+                + "window.addEventListener('unhandledrejection',function(e){"
+                + "window.__furbErrors.push(String(e.reason||'rejection'));});"
+                + "setTimeout(function(){try{"
+                + "var text=(document.body?document.body.innerText:'')||'';"
+                + "if(text.trim().length===0){var d=document.createElement('div');"
+                + "d.style.cssText='font:14px system-ui;padding:24px;color:#111;"
+                + "background:#fff;line-height:1.6';"
+                + "d.textContent='This extension page did not load. '"
+                + "+(window.__furbErrors.length?('Error: '+window.__furbErrors[0])"
+                + ":'It may need its background service, which Android WebView "
+                + "cannot run.');document.body.appendChild(d);}}catch(e){}},3500);"
+                + "})();</script>");
         String full = html;
+        JSONObject storedFiles = item.optJSONObject("files");
+        if (storedFiles != null && pagePath != null && pagePath.length() > 0) {
+            String original = storedFiles.optString(pagePath, "");
+            if (original.length() > 0 && !original.startsWith("base64:")) {
+                full = original;
+            }
+        }
         int headEnd = full.toLowerCase(java.util.Locale.US).indexOf("</head>");
         if (headEnd >= 0) {
             full = full.substring(0, headEnd) + page.toString()
@@ -4222,7 +4262,7 @@ public class MainActivity extends Activity {
     }
 
 
-    private String readZipEntryText(java.util.zip.ZipInputStream zip, int maxBytes)
+    private byte[] readZipEntryBytes(java.util.zip.ZipInputStream zip, int maxBytes)
             throws Exception {
         java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
         byte[] buffer = new byte[32768];
@@ -4234,7 +4274,12 @@ public class MainActivity extends Activity {
                         + (maxBytes / 1000000) + " MB");
             }
         }
-        return new String(out.toByteArray(), "UTF-8");
+        return out.toByteArray();
+    }
+
+    private String readZipEntryText(java.util.zip.ZipInputStream zip, int maxBytes)
+            throws Exception {
+        return new String(readZipEntryBytes(zip, maxBytes), "UTF-8");
     }
 
     private void addNeededPaths(java.util.Set<String> needed, JSONArray paths) {
@@ -4319,8 +4364,10 @@ public class MainActivity extends Activity {
             }
         }
 
-        // Pass 2: read only the files the extension actually uses on
-        // pages (content scripts, popup/options, locales, resources).
+        // Pass 2: keep every package file. Popup/settings pages built
+        // with modern tools load their own assets (JS chunks, CSS,
+        // fonts, images, wasm) at runtime; missing any of them leaves
+        // a blank page, which is exactly what must not happen.
         java.util.Map<String, String> files =
                 new java.util.HashMap<String, String>();
         if (manifestPath != null) files.put(manifestPath, manifestText);
@@ -4336,33 +4383,19 @@ public class MainActivity extends Activity {
             boolean textFile = pl.endsWith(".js") || pl.endsWith(".css")
                     || pl.endsWith(".json") || pl.endsWith(".html")
                     || pl.endsWith(".htm") || pl.endsWith(".svg")
-                    || pl.endsWith(".txt");
-            if (!textFile) continue;
-            boolean wanted;
-            if (manifest == null) {
-                wanted = pl.endsWith(".js") || pl.endsWith(".css");
-            } else {
-                String rel = path.startsWith(base) ? path.substring(base.length()) : path;
-                wanted = needed.contains(rel) || needed.contains(path)
-                        || rel.startsWith("_locales/");
-                if (!wanted) {
-                    for (String dir : neededDirs) {
-                        if (rel.startsWith(dir)) { wanted = true; break; }
-                    }
-                }
-                if (!wanted) {
-                    for (String need : needed) {
-                        if (path.endsWith("/" + need)) { wanted = true; break; }
-                    }
-                }
-            }
-            if (!wanted) continue;
-            String content = readZipEntryText(zip, 20000000);
-            total += content.length();
+                    || pl.endsWith(".txt") || pl.endsWith(".xml")
+                    || pl.endsWith(".map");
+            byte[] bytes = readZipEntryBytes(zip, 20000000);
+            total += bytes.length;
             if (total > 40000000) {
-                throw new Exception("extension page code is larger than 40 MB");
+                throw new Exception("extension package is larger than 40 MB");
             }
-            files.put(path, content);
+            if (textFile) {
+                files.put(path, new String(bytes, "UTF-8"));
+            } else {
+                files.put(path, "base64:" + android.util.Base64.encodeToString(
+                        bytes, android.util.Base64.NO_WRAP));
+            }
         }
         zip.close();
         if (files.isEmpty()) return null;
@@ -4413,6 +4446,7 @@ public class MainActivity extends Activity {
                         || pl.contains("options") || pl.contains("devtools")) {
                     continue;
                 }
+                if (e.getValue().startsWith("base64:")) continue;
                 if (pl.endsWith(".js")) js.append(e.getValue()).append("\n");
                 else if (pl.endsWith(".css")) css.append(e.getValue()).append("\n");
             }
@@ -4478,7 +4512,7 @@ public class MainActivity extends Activity {
                 String rel = e.getKey().startsWith(base)
                         ? e.getKey().substring(base.length()) : e.getKey();
                 storedBytes += e.getValue().length();
-                if (storedBytes > 20000000) break;
+                if (storedBytes > 40000000) break;
                 storedFiles.put(rel, e.getValue());
             }
             if (storedFiles.length() > 0) item.put("files", storedFiles);
@@ -4488,6 +4522,7 @@ public class MainActivity extends Activity {
                 String path = e.getKey();
                 String rel = path.startsWith(base) ? path.substring(base.length()) : path;
                 String pl = rel.toLowerCase(java.util.Locale.US);
+                if (e.getValue().startsWith("base64:")) continue;
                 if (!(pl.endsWith(".html") || pl.endsWith(".css")
                         || pl.endsWith(".js") || pl.endsWith(".json")
                         || pl.endsWith(".svg") || pl.endsWith(".txt"))) continue;
@@ -4988,6 +5023,16 @@ public class MainActivity extends Activity {
         if ("river".equals(theme)) return "Design 8 - River Flow";
         if ("orbit".equals(theme)) return "Design 9 - Orbit";
         return "Design 7 - Pulse";
+    }
+
+    private android.graphics.drawable.Drawable themeWallpaper() {
+        try {
+            String name = "theme_" + themeName();
+            int id = getResources().getIdentifier(name, "drawable",
+                    getPackageName());
+            if (id != 0) return getResources().getDrawable(id, null);
+        } catch (Exception ignored) { }
+        return null;
     }
 
     private String themeSymbol() {
