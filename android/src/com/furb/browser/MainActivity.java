@@ -3,13 +3,24 @@ package com.furb.browser;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.PictureInPictureParams;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ContentValues;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
@@ -21,7 +32,13 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.provider.MediaStore;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import android.util.Rational;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -35,6 +52,7 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
+import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.EditText;
@@ -50,6 +68,10 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
@@ -60,6 +82,15 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.security.KeyStore;
+import java.security.SecureRandom;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 /**
  * FUR-B Browser for Android.
@@ -76,6 +107,8 @@ public class MainActivity extends Activity {
     private static final String DEFAULT_SEARXNG = "https://searx.be";
     private static final int FILE_CHOOSER_REQUEST = 1001;
     private static final int VOICE_SEARCH_REQUEST = 1002;
+    private static final int WALLPAPER_REQUEST = 1003;
+    private static final int NOTIFICATION_REQUEST = 1004;
 
     private static int INK = 0xFF101828;
     private static int MUTED = 0xFF667085;
@@ -118,6 +151,7 @@ public class MainActivity extends Activity {
         String url = HOME_URL;
         boolean isPrivate = false;
         boolean isHome = true;
+        String group = "";
     }
 
     private final List<Tab> tabs = new ArrayList<Tab>();
@@ -142,12 +176,21 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> filePathCallback;
     private View customFullscreenView;
     private WebChromeClient.CustomViewCallback fullscreenCallback;
-    private int blockedCount = 0;
+    private volatile int blockedCount = 0;
+    private volatile int totalBlockedCount = 0;
     private FrameLayout suggestionPanel;
     private LinearLayout suggestionList;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private int suggestionToken = 0;
     private View nightShield;
+    private TextView pullIndicator;
+    private Bitmap wallpaperBitmap;
+    private FrameLayout stageView;
+    private LinearLayout splitPane;
+    private WebView splitWebView;
+    private TextView splitTitle;
+    private boolean splitFocused = false;
+    private boolean cricketHomeRefreshed = false;
 
     private int dp(int v) {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
@@ -202,6 +245,7 @@ public class MainActivity extends Activity {
             getWindow().setNavigationBarColor(CHROME_BG);
         } catch (Exception ignored) { }
         adBlockEnabled = prefs.getBoolean("adblock", true);
+        totalBlockedCount = prefs.getInt("blocked_total", 0);
         desktopMode = prefs.getBoolean("desktop", false);
 
         buildChrome();
@@ -209,10 +253,20 @@ public class MainActivity extends Activity {
         String intentUrl = urlFromIntent(getIntent());
         if (intentUrl != null) {
             newTab(intentUrl, false);
-        } else if (!restoreTabs()) {
+        } else if (!prefs.getBoolean("restore_tabs", true) || !restoreTabs()) {
             newTab(HOME_URL, false);
         }
         showTab(currentIndex);
+        refreshCricketCache(false);
+        uiHandler.postDelayed(new Runnable() {
+            @Override public void run() { checkPriceWatches(false); }
+        }, 2500);
+        if (!prefs.getBoolean("onboarded", false)) {
+            prefs.edit().putBoolean("onboarded", true).apply();
+            uiHandler.postDelayed(new Runnable() {
+                @Override public void run() { showOnboarding(true); }
+            }, 450);
+        }
     }
 
     @Override
@@ -251,7 +305,7 @@ public class MainActivity extends Activity {
         topBar.setPadding(dp(10), dp(8), dp(6), dp(8));
         topBar.setElevation(dp(2));
 
-        TextView logo = text("FUR-B", 15, INK, true);
+        TextView logo = text("FUR-B", 15, Color.WHITE, true);
         logo.setPadding(dp(2), 0, dp(8), 0);
         topBar.addView(logo);
 
@@ -330,9 +384,19 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
 
         FrameLayout stage = new FrameLayout(this);
+        stageView = stage;
         content = new FrameLayout(this);
         stage.addView(content, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        splitPane = new LinearLayout(this);
+        splitPane.setOrientation(LinearLayout.VERTICAL);
+        splitPane.setBackgroundColor(Color.WHITE);
+        splitPane.setElevation(dp(6));
+        splitPane.setVisibility(View.GONE);
+        FrameLayout.LayoutParams splitLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(340));
+        splitLp.gravity = Gravity.BOTTOM;
+        stage.addView(splitPane, splitLp);
         overlay = new FrameLayout(this);
         overlay.setVisibility(View.GONE);
         stage.addView(overlay, new FrameLayout.LayoutParams(
@@ -349,6 +413,16 @@ public class MainActivity extends Activity {
                 ? View.VISIBLE : View.GONE);
         stage.addView(nightShield, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        pullIndicator = text("\u2193  Release to refresh", 12.5f, Color.WHITE, true);
+        pullIndicator.setGravity(Gravity.CENTER);
+        pullIndicator.setBackground(rounded(GREEN, 999));
+        pullIndicator.setPadding(dp(16), dp(8), dp(16), dp(8));
+        pullIndicator.setVisibility(View.GONE);
+        FrameLayout.LayoutParams pullLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pullLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        pullLp.setMargins(0, dp(12), 0, 0);
+        stage.addView(pullIndicator, pullLp);
         root.addView(stage, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -393,11 +467,54 @@ public class MainActivity extends Activity {
         root.addView(bottomBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        View.OnTouchListener swipeTabs = makeSwipeTabListener();
+        topBar.setOnTouchListener(swipeTabs);
+        addressBar.setOnTouchListener(swipeTabs);
+        starButton.setOnTouchListener(swipeTabs);
+        reloadButton.setOnTouchListener(swipeTabs);
+        bottomBar.setOnTouchListener(swipeTabs);
+        for (int i = 0; i < bottomBar.getChildCount(); i++) {
+            bottomBar.getChildAt(i).setOnTouchListener(swipeTabs);
+        }
         setContentView(root);
     }
 
+    // Swipe left/right on the address bar (or bottom toolbar) to move
+    // between tabs. Observes touches only, so taps and typing still work.
+    private View.OnTouchListener makeSwipeTabListener() {
+        return new View.OnTouchListener() {
+            private float downX;
+            private float downY;
+            @Override public boolean onTouch(View v, MotionEvent e) {
+                if (!prefs.getBoolean("swipe_tabs", true) || tabs.size() < 2) return false;
+                if (v == addressBar && addressBar.hasFocus()) return false;
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    downX = e.getRawX();
+                    downY = e.getRawY();
+                } else if (e.getAction() == MotionEvent.ACTION_UP) {
+                    float dx = e.getRawX() - downX;
+                    float dy = e.getRawY() - downY;
+                    if (Math.abs(dx) > dp(72) && Math.abs(dx) > Math.abs(dy) * 2) {
+                        int target = dx < 0 ? currentIndex + 1 : currentIndex - 1;
+                        if (target >= 0 && target < tabs.size()) {
+                            hideKeyboard();
+                            addressBar.clearFocus();
+                            hideSuggestions();
+                            showTab(target);
+                        } else {
+                            Toast.makeText(MainActivity.this,
+                                    dx < 0 ? "Last tab" : "First tab",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                }
+                return false;
+            }
+        };
+    }
+
     private TextView bottomButton(String label, String description) {
-        TextView t = text(label, 20, INK, true);
+        TextView t = text(label, 20, Color.WHITE, true);
         t.setGravity(Gravity.CENTER);
         t.setContentDescription(description);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -444,13 +561,22 @@ public class MainActivity extends Activity {
 
     private void showTab(int index) {
         if (tabs.isEmpty()) return;
+        int previous = currentIndex;
         currentIndex = Math.max(0, Math.min(index, tabs.size() - 1));
         for (int i = 0; i < tabs.size(); i++) {
             tabs.get(i).container.setVisibility(i == currentIndex ? View.VISIBLE : View.GONE);
         }
         Tab t = currentTab();
+        try {
+            CookieManager.getInstance().setAcceptCookie(!t.isPrivate);
+            CookieManager.getInstance().setAcceptThirdPartyCookies(t.webView,
+                    !t.isPrivate && !prefs.getBoolean("block_3p_cookies", false));
+        } catch (Exception ignored) { }
+        t.container.animate().cancel();
+        int direction = currentIndex > previous ? 1 : (currentIndex < previous ? -1 : 0);
         t.container.setAlpha(0f);
-        t.container.animate().alpha(1f).setDuration(180).start();
+        t.container.setTranslationX(direction * dp(42));
+        t.container.animate().alpha(1f).translationX(0).setDuration(230).start();
         updateChrome();
         saveTabs();
     }
@@ -492,17 +618,20 @@ public class MainActivity extends Activity {
         boolean priv = t.isPrivate;
         topBar.setBackgroundColor(priv ? PRIVATE_BG : CHROME_BG);
         bottomBar.setBackgroundColor(priv ? PRIVATE_BG : CHROME_BG);
-        int fg = priv ? Color.WHITE : INK;
-        backButton.setTextColor(t.webView.canGoBack() || !t.isHome ? fg : MUTED);
-        forwardButton.setTextColor(t.webView.canGoForward() ? fg : MUTED);
+        int fg = Color.WHITE;
+        backButton.setTextColor(t.webView.canGoBack() || !t.isHome ? fg : 0xFF7D8A99);
+        forwardButton.setTextColor(t.webView.canGoForward() ? fg : 0xFF7D8A99);
         for (int i = 0; i < bottomBar.getChildCount(); i++) {
             View child = bottomBar.getChildAt(i);
             if (child instanceof TextView && child != backButton && child != forwardButton) {
                 ((TextView) child).setTextColor(fg);
             }
         }
+        if (splitPane != null && splitPane.getVisibility() == View.VISIBLE) {
+            splitPane.setBackgroundColor(Color.WHITE);
+        }
         starButton.setText(isBookmarked(t.url) ? "★" : "☆");
-        starButton.setTextColor(priv ? Color.WHITE : (isBookmarked(t.url) ? GREEN : INK));
+        starButton.setTextColor(isBookmarked(t.url) ? GREEN : Color.WHITE);
         reloadButton.setTextColor(fg);
         if (!addressBar.hasFocus()) {
             addressBar.setText(t.isHome ? "" : t.url);
@@ -523,6 +652,7 @@ public class MainActivity extends Activity {
             saveTabs();
             return;
         }
+        url = upgradeHttps(url);
         t.isHome = false;
         t.url = url;
         updateTabUi(t);
@@ -548,6 +678,12 @@ public class MainActivity extends Activity {
     private void goBack() {
         if (overlay.getVisibility() == View.VISIBLE) {
             hideOverlay();
+            return;
+        }
+        if (splitFocused && splitWebView != null
+                && splitPane.getVisibility() == View.VISIBLE
+                && splitWebView.canGoBack()) {
+            splitWebView.goBack();
             return;
         }
         Tab t = currentTab();
@@ -586,7 +722,9 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
-        s.setAllowFileAccess(false);
+        s.setAllowFileAccess(true);
+        s.setAllowFileAccessFromFileURLs(false);
+        s.setAllowUniversalAccessFromFileURLs(false);
         s.setAllowContentAccess(true);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
@@ -595,6 +733,7 @@ public class MainActivity extends Activity {
         s.setDisplayZoomControls(false);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setLoadsImagesAutomatically(!prefs.getBoolean("data_saver", false));
+        s.setTextZoom(prefs.getInt("text_zoom", 100));
         s.setSupportMultipleWindows(true);
         s.setJavaScriptCanOpenWindowsAutomatically(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
@@ -602,7 +741,41 @@ public class MainActivity extends Activity {
         applyUserAgent(tab);
 
         CookieManager.getInstance().setAcceptCookie(!tab.isPrivate);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, !tab.isPrivate);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv,
+                !tab.isPrivate && !prefs.getBoolean("block_3p_cookies", false));
+
+        wv.setOnTouchListener(new View.OnTouchListener() {
+            private float downY;
+            private boolean atTop;
+            @Override public boolean onTouch(View v, MotionEvent e) {
+                if (!prefs.getBoolean("pull_refresh", true) || tab.isHome
+                        || tab != currentTab()) return false;
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    downY = e.getRawY();
+                    atTop = tab.webView.getScrollY() <= 0;
+                } else if (e.getAction() == MotionEvent.ACTION_MOVE && atTop) {
+                    float dy = e.getRawY() - downY;
+                    if (dy > dp(64) && tab.webView.getScrollY() <= 0) {
+                        pullIndicator.setText(dy > dp(96)
+                                ? "\u21bb  Release to refresh"
+                                : "\u2193  Pull to refresh");
+                        pullIndicator.setVisibility(View.VISIBLE);
+                    } else {
+                        pullIndicator.setVisibility(View.GONE);
+                    }
+                } else if (e.getAction() == MotionEvent.ACTION_UP
+                        || e.getAction() == MotionEvent.ACTION_CANCEL) {
+                    float dy = e.getRawY() - downY;
+                    pullIndicator.setVisibility(View.GONE);
+                    if (atTop && dy > dp(96) && tab.webView.getScrollY() <= 0
+                            && e.getAction() == MotionEvent.ACTION_UP) {
+                        tab.webView.reload();
+                    }
+                    atTop = false;
+                }
+                return false;
+            }
+        });
 
         wv.setDownloadListener(new DownloadListener() {
             @Override
@@ -629,6 +802,10 @@ public class MainActivity extends Activity {
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 if (adBlockEnabled && isBlockedHost(request.getUrl().getHost())) {
                     blockedCount++;
+                    totalBlockedCount++;
+                    if (totalBlockedCount % 25 == 0) {
+                        prefs.edit().putInt("blocked_total", totalBlockedCount).apply();
+                    }
                     return new WebResourceResponse("text/plain", "utf-8",
                             new ByteArrayInputStream(new byte[0]));
                 }
@@ -723,8 +900,13 @@ public class MainActivity extends Activity {
     private boolean handleNavigation(Tab tab, Uri uri) {
         if (uri == null) return false;
         String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
+        if (scheme.equals("http") && prefs.getBoolean("https_only", false)) {
+            tab.webView.loadUrl("https" + uri.toString().substring(4));
+            return true;
+        }
         if (scheme.equals("http") || scheme.equals("https") || scheme.equals("about")
-                || scheme.equals("data") || scheme.equals("blob")) {
+                || scheme.equals("data") || scheme.equals("blob")
+                || scheme.equals("file")) {
             return false;
         }
         try {
@@ -820,6 +1002,11 @@ public class MainActivity extends Activity {
             }
             return;
         }
+        if (requestCode == WALLPAPER_REQUEST && resultCode == RESULT_OK
+                && data != null && data.getData() != null) {
+            saveWallpaper(data.getData());
+            return;
+        }
         if (requestCode == FILE_CHOOSER_REQUEST && filePathCallback != null) {
             Uri[] results = null;
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
@@ -834,8 +1021,11 @@ public class MainActivity extends Activity {
 
     private ScrollView buildHomeView(final Tab tab) {
         ScrollView scroll = new ScrollView(this);
+        Bitmap wallpaper = tab.isPrivate ? null : loadWallpaperBitmap();
         if (tab.isPrivate) {
             scroll.setBackgroundColor(PRIVATE_BG);
+        } else if (wallpaper != null) {
+            scroll.setBackground(new BitmapDrawable(getResources(), wallpaper));
         } else {
             scroll.setBackground(new GradientDrawable(
                     GradientDrawable.Orientation.TOP_BOTTOM,
@@ -852,6 +1042,7 @@ public class MainActivity extends Activity {
 
         TextView logo = text(themeSymbol() + "\nFUR-B", 40, tab.isPrivate ? Color.WHITE : HOME_TEXT, true);
         logo.setGravity(Gravity.CENTER);
+        if (wallpaper != null) logo.setShadowLayer(dp(3), 0, dp(1), 0xCC000000);
         page.addView(logo);
 
         TextView tagline = text(tab.isPrivate
@@ -920,6 +1111,16 @@ public class MainActivity extends Activity {
             }
         });
 
+        if (!prefs.getBoolean("show_shortcuts", true)) {
+            TextView noteOnly = text(adBlockEnabled
+                    ? "Ad and tracker blocking is on."
+                    : "Ad blocking is off. Turn it on in Privacy Dashboard.",
+                    12, tab.isPrivate ? 0xFFCFC7E8 : MUTED, false);
+            noteOnly.setGravity(Gravity.CENTER);
+            noteOnly.setPadding(0, dp(28), 0, 0);
+            page.addView(noteOnly);
+            return scroll;
+        }
         TextView shortcutsLabel = text("Shortcuts", 13, tab.isPrivate ? Color.WHITE : HOME_TEXT, true);
         shortcutsLabel.setPadding(dp(2), dp(26), 0, dp(10));
         shortcutsLabel.setLayoutParams(new LinearLayout.LayoutParams(
@@ -970,10 +1171,33 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
 
+        if (!tab.isPrivate) {
+            LinearLayout cricketCard = new LinearLayout(this);
+            cricketCard.setOrientation(LinearLayout.VERTICAL);
+            cricketCard.setBackground(roundedStroke(TILE_BG, LINE, 16));
+            cricketCard.setPadding(dp(16), dp(13), dp(16), dp(13));
+            LinearLayout.LayoutParams cricketLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            cricketLp.setMargins(dp(4), dp(16), dp(4), 0);
+            cricketCard.setLayoutParams(cricketLp);
+            TextView cricketTitle = text("\uD83C\uDFCF  Live Cricket",
+                    14, TILE_TEXT, true);
+            cricketCard.addView(cricketTitle);
+            TextView cricketDetail = text(cricketHomeDetail(),
+                    12, HOME_MUTED, false);
+            cricketDetail.setPadding(0, dp(4), 0, 0);
+            cricketCard.addView(cricketDetail);
+            cricketCard.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { showCricket(); }
+            });
+            page.addView(cricketCard);
+        }
+
         TextView note = text(adBlockEnabled
                 ? "Ad and tracker blocking is on."
-                : "Ad blocking is off. Turn it on in the menu.",
-                12, tab.isPrivate ? 0xFFCFC7E8 : MUTED, false);
+                : "Ad blocking is off. Turn it on in Privacy Dashboard.",
+                12, tab.isPrivate ? 0xFFCFC7E8 : HOME_MUTED, false);
         note.setGravity(Gravity.CENTER);
         note.setPadding(0, dp(24), 0, 0);
         page.addView(note);
@@ -1032,53 +1256,41 @@ public class MainActivity extends Activity {
 
     private void showTabTray() {
         LinearLayout sheet = overlaySheet("Tabs");
+        TextView hint = text("Long-press a tab to group it. Swipe the address bar to switch tabs.",
+                11.5f, MUTED, false);
+        hint.setPadding(dp(2), 0, dp(2), dp(10));
+        sheet.addView(hint);
         ScrollView scroll = new ScrollView(this);
-        LinearLayout list = new LinearLayout(this);
+        final LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
         scroll.addView(list);
         sheet.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(320)));
 
-        for (int i = 0; i < tabs.size(); i++) {
-            final int index = i;
-            Tab t = tabs.get(i);
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setBackground(rounded(i == currentIndex ? 0xFFE7F6EC : BG, 12));
-            row.setPadding(dp(12), dp(10), dp(6), dp(10));
-            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rowLp.setMargins(0, 0, 0, dp(7));
-            row.setLayoutParams(rowLp);
-
-            LinearLayout labels = new LinearLayout(this);
-            labels.setOrientation(LinearLayout.VERTICAL);
-            TextView title = text((t.isPrivate ? "Private · " : "") + t.title,
-                    14, INK, true);
-            title.setSingleLine(true);
-            TextView url = text(t.isHome ? "Home" : t.url, 11.5f, MUTED, false);
-            url.setSingleLine(true);
-            labels.addView(title);
-            labels.addView(url);
-            row.addView(labels, new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            TextView close = iconButton("×", 20);
-            close.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    closeTab(index);
-                    if (overlay.getVisibility() == View.VISIBLE) showTabTray();
+        // Group sections, in the order groups first appear, with headings
+        // shown only when at least one group exists.
+        java.util.List<String> groupOrder = new ArrayList<String>();
+        for (Tab t : tabs) {
+            String g = t.group == null ? "" : t.group;
+            if (!groupOrder.contains(g)) groupOrder.add(g);
+        }
+        boolean hasGroups = groupOrder.size() > 1
+                || (groupOrder.size() == 1 && groupOrder.get(0).length() > 0);
+        java.util.List<Integer> order = new ArrayList<Integer>();
+        for (String g : groupOrder) {
+            if (hasGroups) {
+                int count = 0;
+                for (Tab t : tabs) if (g.equals(t.group == null ? "" : t.group)) count++;
+                sectionLabel(list, (g.length() == 0 ? "UNGROUPED" : g.toUpperCase())
+                        + "  (" + count + ")");
+            }
+            for (int i = 0; i < tabs.size(); i++) {
+                if (g.equals(tabs.get(i).group == null ? "" : tabs.get(i).group)) {
+                    order.add(i);
                 }
-            });
-            row.addView(close);
-            row.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    hideOverlay();
-                    showTab(index);
-                }
-            });
-            list.addView(row);
+            }
+            for (int idx : order) addTabTrayRow(list, idx);
+            order.clear();
         }
 
         LinearLayout actions = new LinearLayout(this);
@@ -1114,6 +1326,119 @@ public class MainActivity extends Activity {
         sheet.addView(actions);
     }
 
+    private void addTabTrayRow(LinearLayout list, int i) {
+        final int index = i;
+        Tab t = tabs.get(i);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(rounded(index == currentIndex ? 0xFFE7F6EC : BG, 12));
+        row.setPadding(dp(12), dp(10), dp(6), dp(10));
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowLp.setMargins(0, 0, 0, dp(7));
+        row.setLayoutParams(rowLp);
+
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        TextView title = text((t.isPrivate ? "Private · " : "") + t.title,
+                14, INK, true);
+        title.setSingleLine(true);
+        TextView url = text(t.isHome ? "Home" : t.url, 11.5f, MUTED, false);
+        url.setSingleLine(true);
+        labels.addView(title);
+        labels.addView(url);
+        row.addView(labels, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView close = iconButton("×", 20);
+        close.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                closeTab(index);
+                if (overlay.getVisibility() == View.VISIBLE) showTabTray();
+            }
+        });
+        row.addView(close);
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                hideOverlay();
+                showTab(index);
+            }
+        });
+        row.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) {
+                showGroupPicker(index);
+                return true;
+            }
+        });
+        list.addView(row);
+    }
+
+    private void showGroupPicker(final int index) {
+        if (index < 0 || index >= tabs.size()) return;
+        final Tab tab = tabs.get(index);
+        final java.util.List<String> groups = new ArrayList<String>();
+        for (Tab t : tabs) {
+            if (t.group != null && t.group.length() > 0 && !groups.contains(t.group)) {
+                groups.add(t.group);
+            }
+        }
+        java.util.List<String> options = new ArrayList<String>();
+        for (String g : groups) {
+            options.add((g.equals(tab.group) ? "\u2713  " : "") + g);
+        }
+        options.add("New group\u2026");
+        if (tab.group != null && tab.group.length() > 0) options.add("Remove from group");
+        new AlertDialog.Builder(this)
+                .setTitle("Tab group")
+                .setItems(options.toArray(new String[0]),
+                        new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int which) {
+                        if (which < groups.size()) {
+                            tab.group = groups.get(which);
+                            saveTabs();
+                            showTabTray();
+                        } else if (which == groups.size()) {
+                            showNewGroupDialog(index);
+                        } else {
+                            tab.group = "";
+                            saveTabs();
+                            showTabTray();
+                        }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showNewGroupDialog(final int index) {
+        final EditText input = new EditText(this);
+        input.setHint("Group name, e.g. Study");
+        input.setSingleLine(true);
+        new AlertDialog.Builder(this)
+                .setTitle("New tab group")
+                .setView(input)
+                .setPositiveButton("Create", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int which) {
+                        String name = input.getText().toString().trim();
+                        if (name.length() == 0) {
+                            Toast.makeText(MainActivity.this,
+                                    "Group name is empty", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        if (name.length() > 30) name = name.substring(0, 30);
+                        if (index >= 0 && index < tabs.size()) {
+                            tabs.get(index).group = name;
+                            saveTabs();
+                        }
+                        showTabTray();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+
     private void showMenu() {
         Tab t = currentTab();
         LinearLayout sheet = overlaySheet("FUR-B");
@@ -1140,6 +1465,35 @@ public class MainActivity extends Activity {
                 ? "Remove Bookmark" : "Add Bookmark", null, new Runnable() {
             @Override public void run() { toggleBookmark(); }
         });
+        addMenuRow(list, "Reader Mode", "Clean article view, adjustable text", new Runnable() {
+            @Override public void run() { showReaderMode(); }
+        });
+        addMenuRow(list, "Dark Web: " + (isExtensionEnabled("dark-web") ? "On" : "Off"),
+                "Dark background for bright websites", new Runnable() {
+            @Override public void run() {
+                boolean next = !isExtensionEnabled("dark-web");
+                setExtensionEnabled("dark-web", next);
+                Tab cur = currentTab();
+                if (cur != null && !cur.isHome) cur.webView.reload();
+                Toast.makeText(MainActivity.this,
+                        "Dark Web " + (next ? "on" : "off"), Toast.LENGTH_SHORT).show();
+            }
+        });
+        addMenuRow(list, "Translate Page", "Bangla, English and more languages", new Runnable() {
+            @Override public void run() { showTranslatePicker(); }
+        });
+        addMenuRow(list, "Add to Collection", "Save this page into a collection", new Runnable() {
+            @Override public void run() { showAddToCollection(); }
+        });
+        addMenuRow(list, "Collections", collectionCount() + " collections saved on this device",
+                new Runnable() {
+            @Override public void run() { showCollections(); }
+        });
+        addMenuRow(list, "Privacy Dashboard",
+                totalBlockedCount + " ads/trackers blocked in total",
+                new Runnable() {
+            @Override public void run() { showPrivacyDashboard(); }
+        });
         addMenuRow(list, "AI Chat", "DuckDuckGo AI models - free, no account", new Runnable() {
             @Override public void run() { showAiChat(); }
         });
@@ -1151,6 +1505,54 @@ public class MainActivity extends Activity {
         });
         addMenuRow(list, "Tab Search", tabs.size() + " open tabs", new Runnable() {
             @Override public void run() { showTabSearch(); }
+        });
+        addMenuRow(list, "Save Page Offline", "Read this page later without internet",
+                new Runnable() {
+            @Override public void run() { savePageOffline(); }
+        });
+        addMenuRow(list, "Saved Pages", offlinePageCount() + " pages saved on this device",
+                new Runnable() {
+            @Override public void run() { showSavedPages(); }
+        });
+        addMenuRow(list, "Screenshot", "Save and share a picture of this page",
+                new Runnable() {
+            @Override public void run() { takeScreenshot(); }
+        });
+        addMenuRow(list, "Home Wallpaper",
+                wallpaperFile().exists() ? "Your photo is on - tap to change or remove"
+                        : "Use your photo as the home background",
+                new Runnable() {
+            @Override public void run() { showWallpaperOptions(); }
+        });
+        addMenuRow(list, "Picture-in-Picture", "Shrink FUR-B to a floating window",
+                new Runnable() {
+            @Override public void run() { enterPip(); }
+        });
+        addMenuRow(list, splitWebView != null
+                        && splitPane.getVisibility() == View.VISIBLE
+                        ? "Close Split Screen" : "Split Screen",
+                "Two pages at once - drag the divider to resize",
+                new Runnable() {
+            @Override public void run() { showSplitPicker(); }
+        });
+        addMenuRow(list, "Password Vault",
+                vaultCount() + " logins - encrypted on this device only",
+                new Runnable() {
+            @Override public void run() { showVault(); }
+        });
+        addMenuRow(list, "Live Cricket",
+                cricketMenuDetail(),
+                new Runnable() {
+            @Override public void run() { showCricket(); }
+        });
+        addMenuRow(list, "Price Watch",
+                priceWatchCount() + " watched - checks when FUR-B opens",
+                new Runnable() {
+            @Override public void run() { showPriceWatch(); }
+        });
+        addMenuRow(list, "Tips & Gestures", "Swipe, pull, groups and more",
+                new Runnable() {
+            @Override public void run() { showOnboarding(false); }
         });
         addMenuRow(list, "Data Saver",
                 prefs.getBoolean("data_saver", false) ? "On - images blocked" : "Off",
@@ -1214,16 +1616,6 @@ public class MainActivity extends Activity {
                         "Desktop site " + (desktopMode ? "on" : "off"), Toast.LENGTH_SHORT).show();
             }
         });
-        addMenuRow(list, "Ad Blocking: " + (adBlockEnabled ? "On" : "Off"),
-                blockedCount > 0 ? blockedCount + " requests blocked this session" : null,
-                new Runnable() {
-            @Override public void run() {
-                adBlockEnabled = !adBlockEnabled;
-                prefs.edit().putBoolean("adblock", adBlockEnabled).apply();
-                Toast.makeText(MainActivity.this,
-                        "Ad blocking " + (adBlockEnabled ? "on" : "off"), Toast.LENGTH_SHORT).show();
-            }
-        });
         addMenuRow(list, "Downloads", null, new Runnable() {
             @Override public void run() {
                 try {
@@ -1234,20 +1626,30 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        addMenuRow(list, "Clear History", null, new Runnable() {
-            @Override public void run() {
-                prefs.edit().remove("history").apply();
-                Toast.makeText(MainActivity.this, "History cleared", Toast.LENGTH_SHORT).show();
-            }
+        addMenuRow(list, "Settings",
+                searchEngineLabel() + " - text size, shortcuts, privacy",
+                new Runnable() {
+            @Override public void run() { showSettings(); }
         });
-        addMenuRow(list, "About FUR-B", "Version 1.7.0 - Fast. Private. Beautiful.",
+        addMenuRow(list, "About FUR-B", "Version 2.0.0 - Fast. Private. Beautiful.",
                 new Runnable() {
             @Override public void run() {
                 new AlertDialog.Builder(MainActivity.this)
                         .setTitle("FUR-B")
-                        .setMessage("Version 1.7.0\n\nA clean, fast browser with tabs, "
-                                + "private browsing, bookmarks, history, downloads "
-                                + "and built-in ad blocking.")
+                        .setMessage("Version 2.0.0 - Fast. Private. Beautiful.\n\n"
+                                + "Tabs with groups, private tabs and split screen; "
+                                + "floating search suggestions; Brave by default plus "
+                                + "14 more search engines incl. SearXNG; custom JS/CSS "
+                                + "extensions; reader mode, dark web, translate and "
+                                + "collections; privacy dashboard and settings; voice "
+                                + "search, AI chat, developer tools, password vault, "
+                                + "live cricket, price watch, offline pages, screenshot, "
+                                + "wallpaper and picture-in-picture.\n\n"
+                                + "Everything stays on this device - no account, no "
+                                + "server. Honest limits: Chrome .crx extensions cannot "
+                                + "run in Android WebView (FUR-B extensions are JS/CSS), "
+                                + "and price checks run when the app opens, not from a "
+                                + "server in the background.")
                         .setPositiveButton("OK", null)
                         .show();
             }
@@ -1361,6 +1763,997 @@ public class MainActivity extends Activity {
         }
     }
 
+
+    // ---------- Part 3: Privacy Dashboard + Settings ----------
+
+    private String upgradeHttps(String url) {
+        if (url != null && url.startsWith("http://")
+                && prefs.getBoolean("https_only", false)) {
+            return "https://" + url.substring(7);
+        }
+        return url;
+    }
+
+    private void confirmAction(String title, String message, final Runnable action) {
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(message)
+                .setPositiveButton("Yes, clear", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        action.run();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void clearHistoryData() {
+        prefs.edit().remove("history").apply();
+        for (Tab t : tabs) t.webView.clearHistory();
+    }
+
+    private void clearCookiesAndSiteData() {
+        try {
+            CookieManager.getInstance().removeAllCookies(null);
+            CookieManager.getInstance().flush();
+            WebStorage.getInstance().deleteAllData();
+            for (Tab t : tabs) t.webView.clearFormData();
+        } catch (Exception ignored) { }
+    }
+
+    private void clearCacheData() {
+        for (Tab t : tabs) t.webView.clearCache(true);
+    }
+
+    private void refreshHomeViews() {
+        for (Tab t : tabs) {
+            t.container.removeView(t.homeView);
+            t.homeView = buildHomeView(t);
+            t.container.addView(t.homeView, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            updateTabUi(t);
+        }
+    }
+
+    private LinearLayout sheetList(LinearLayout sheet, int heightDp) {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list);
+        sheet.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp)));
+        return list;
+    }
+
+    private void sectionLabel(LinearLayout list, String label) {
+        TextView t = text(label, 12, GREEN, true);
+        t.setPadding(dp(4), dp(14), 0, dp(8));
+        list.addView(t);
+    }
+
+    private String onOff(boolean on) { return on ? "On" : "Off"; }
+
+    private void showPrivacyDashboard() {
+        LinearLayout sheet = overlaySheet("Privacy Dashboard");
+        LinearLayout list = sheetList(sheet, 470);
+
+        // Hero: blocked counter.
+        LinearLayout hero = new LinearLayout(this);
+        hero.setOrientation(LinearLayout.VERTICAL);
+        hero.setGravity(Gravity.CENTER);
+        hero.setBackground(rounded(0xFFE7F6EC, 16));
+        hero.setPadding(dp(16), dp(18), dp(16), dp(18));
+        LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        heroLp.setMargins(0, 0, 0, dp(7));
+        hero.setLayoutParams(heroLp);
+        TextView big = text(String.valueOf(totalBlockedCount), 34, GREEN, true);
+        big.setGravity(Gravity.CENTER);
+        hero.addView(big);
+        TextView heroLabel = text("ads & trackers blocked in total\n"
+                + blockedCount + " blocked this session  ·  "
+                + BLOCKED_HOSTS.size() + " known ad/tracker hosts",
+                12.5f, MUTED, false);
+        heroLabel.setGravity(Gravity.CENTER);
+        hero.addView(heroLabel);
+        list.addView(hero);
+
+        int privateTabs = 0;
+        for (Tab t : tabs) if (t.isPrivate) privateTabs++;
+        TextView stats = sheetRow("Your data on this device",
+                loadSaved("history").length() + " history pages  ·  "
+                + loadSaved("bookmarks").length() + " bookmarks  ·  "
+                + collectionCount() + " collections\n"
+                + tabs.size() + " open tabs (" + privateTabs + " private)  ·  "
+                + enabledExtensionCount() + " extensions enabled");
+        list.addView(stats);
+
+        sectionLabel(list, "PROTECTION");
+        addMenuRow(list, "Ad & Tracker Blocking: " + onOff(adBlockEnabled),
+                "Blocks known ad and tracking hosts while pages load",
+                new Runnable() {
+            @Override public void run() {
+                adBlockEnabled = !adBlockEnabled;
+                prefs.edit().putBoolean("adblock", adBlockEnabled).apply();
+                refreshHomeViews();
+                showPrivacyDashboard();
+            }
+        });
+        addMenuRow(list, "Block Third-Party Cookies: "
+                        + onOff(prefs.getBoolean("block_3p_cookies", false)),
+                "Stops other sites tracking you here. Embedded logins or comments may break.",
+                new Runnable() {
+            @Override public void run() {
+                boolean next = !prefs.getBoolean("block_3p_cookies", false);
+                prefs.edit().putBoolean("block_3p_cookies", next).apply();
+                for (Tab t : tabs) {
+                    try {
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(
+                                t.webView, !t.isPrivate && !next);
+                    } catch (Exception ignored) { }
+                }
+                showPrivacyDashboard();
+            }
+        });
+        addMenuRow(list, "HTTPS-Only Mode: " + onOff(prefs.getBoolean("https_only", false)),
+                "Upgrades http:// addresses to https:// automatically",
+                new Runnable() {
+            @Override public void run() {
+                prefs.edit().putBoolean("https_only",
+                        !prefs.getBoolean("https_only", false)).apply();
+                showPrivacyDashboard();
+            }
+        });
+        addMenuRow(list, "Clear Data on Exit: "
+                        + onOff(prefs.getBoolean("clear_on_exit", false)),
+                "Clears history, cookies and open tabs when FUR-B closes normally. "
+                + "Android may skip this if the app is force-stopped.",
+                new Runnable() {
+            @Override public void run() {
+                prefs.edit().putBoolean("clear_on_exit",
+                        !prefs.getBoolean("clear_on_exit", false)).apply();
+                showPrivacyDashboard();
+            }
+        });
+
+        sectionLabel(list, "CLEAR DATA");
+        addMenuRow(list, "Clear History", null, new Runnable() {
+            @Override public void run() {
+                confirmAction("Clear History?",
+                        "All saved browsing history will be deleted. "
+                        + "Bookmarks and collections stay.",
+                        new Runnable() {
+                    @Override public void run() {
+                        clearHistoryData();
+                        Toast.makeText(MainActivity.this, "History cleared",
+                                Toast.LENGTH_SHORT).show();
+                        showPrivacyDashboard();
+                    }
+                });
+            }
+        });
+        addMenuRow(list, "Clear Cookies & Site Data",
+                "You will be signed out of websites", new Runnable() {
+            @Override public void run() {
+                confirmAction("Clear Cookies & Site Data?",
+                        "Cookies and website storage will be deleted and you "
+                        + "will be signed out of websites.",
+                        new Runnable() {
+                    @Override public void run() {
+                        clearCookiesAndSiteData();
+                        Toast.makeText(MainActivity.this,
+                                "Cookies & site data cleared", Toast.LENGTH_SHORT).show();
+                        showPrivacyDashboard();
+                    }
+                });
+            }
+        });
+        addMenuRow(list, "Clear Cache", "Frees space; pages may load slower once",
+                new Runnable() {
+            @Override public void run() {
+                clearCacheData();
+                Toast.makeText(MainActivity.this, "Cache cleared",
+                        Toast.LENGTH_SHORT).show();
+                showPrivacyDashboard();
+            }
+        });
+        addMenuRow(list, "Clear All Browsing Data",
+                "History, cookies, cache and open tabs. Bookmarks, collections, "
+                + "extensions and settings stay.", new Runnable() {
+            @Override public void run() {
+                confirmAction("Clear All Browsing Data?",
+                        "History, cookies, cache and open tabs will be cleared. "
+                        + "Bookmarks, collections, extensions and settings stay.",
+                        new Runnable() {
+                    @Override public void run() {
+                        clearHistoryData();
+                        clearCookiesAndSiteData();
+                        clearCacheData();
+                        prefs.edit().remove("openTabs").apply();
+                        while (tabs.size() > 1) closeTab(tabs.size() - 1);
+                        loadInCurrentTab(HOME_URL);
+                        Toast.makeText(MainActivity.this,
+                                "Browsing data cleared", Toast.LENGTH_SHORT).show();
+                        showPrivacyDashboard();
+                    }
+                });
+            }
+        });
+
+        TextView note = text("Private tabs do not save history, and cookies are "
+                + "refused while a private tab is open. Websites and your network "
+                + "can still see your IP address - private mode is not a VPN.",
+                11.5f, MUTED, false);
+        note.setPadding(dp(4), dp(12), dp(4), dp(4));
+        list.addView(note);
+    }
+
+    private void showSettings() {
+        LinearLayout sheet = overlaySheet("Settings");
+        LinearLayout list = sheetList(sheet, 470);
+
+        sectionLabel(list, "SEARCH");
+        addMenuRow(list, "Search Engine", searchEngineLabel() + " - tap to change",
+                new Runnable() {
+            @Override public void run() { showSearchEnginePicker(); }
+        });
+
+        sectionLabel(list, "APPEARANCE");
+        addMenuRow(list, "Theme", themeLabel() + " - tap to change", new Runnable() {
+            @Override public void run() { showThemePicker(); }
+        });
+        addMenuRow(list, "Text Size", prefs.getInt("text_zoom", 100) + "% - tap to change",
+                new Runnable() {
+            @Override public void run() { showTextSizePicker(); }
+        });
+        addMenuRow(list, "Homepage Shortcuts: "
+                        + onOff(prefs.getBoolean("show_shortcuts", true)),
+                "Speed-dial tiles on the home page", new Runnable() {
+            @Override public void run() {
+                prefs.edit().putBoolean("show_shortcuts",
+                        !prefs.getBoolean("show_shortcuts", true)).apply();
+                refreshHomeViews();
+                showSettings();
+            }
+        });
+        addMenuRow(list, "Night Shield: " + onOff(prefs.getBoolean("night_shield", false)),
+                "Warm eye filter over pages", new Runnable() {
+            @Override public void run() {
+                boolean next = !prefs.getBoolean("night_shield", false);
+                prefs.edit().putBoolean("night_shield", next).apply();
+                if (nightShield != null) {
+                    nightShield.setVisibility(next ? View.VISIBLE : View.GONE);
+                }
+                showSettings();
+            }
+        });
+
+        sectionLabel(list, "BROWSING");
+        addMenuRow(list, "Desktop Site: " + onOff(desktopMode), null, new Runnable() {
+            @Override public void run() {
+                desktopMode = !desktopMode;
+                prefs.edit().putBoolean("desktop", desktopMode).apply();
+                for (Tab tab : tabs) applyUserAgent(tab);
+                Tab cur = currentTab();
+                if (cur != null && !cur.isHome) cur.webView.reload();
+                showSettings();
+            }
+        });
+        addMenuRow(list, "Data Saver: " + onOff(prefs.getBoolean("data_saver", false)),
+                "Blocks images to save mobile data", new Runnable() {
+            @Override public void run() {
+                boolean next = !prefs.getBoolean("data_saver", false);
+                prefs.edit().putBoolean("data_saver", next).apply();
+                for (Tab t : tabs) {
+                    t.webView.getSettings().setLoadsImagesAutomatically(!next);
+                }
+                Tab cur = currentTab();
+                if (cur != null && !cur.isHome) cur.webView.reload();
+                showSettings();
+            }
+        });
+        addMenuRow(list, "Swipe Address Bar for Tabs: "
+                        + onOff(prefs.getBoolean("swipe_tabs", true)),
+                "Swipe left or right on the address bar to switch tabs",
+                new Runnable() {
+            @Override public void run() {
+                prefs.edit().putBoolean("swipe_tabs",
+                        !prefs.getBoolean("swipe_tabs", true)).apply();
+                showSettings();
+            }
+        });
+        addMenuRow(list, "Pull to Refresh: "
+                        + onOff(prefs.getBoolean("pull_refresh", true)),
+                "Pull down at the top of a page to reload it", new Runnable() {
+            @Override public void run() {
+                prefs.edit().putBoolean("pull_refresh",
+                        !prefs.getBoolean("pull_refresh", true)).apply();
+                showSettings();
+            }
+        });
+        addMenuRow(list, "Home Wallpaper",
+                wallpaperFile().exists() ? "Your photo - tap to change or remove"
+                        : "Use your photo as the home background", new Runnable() {
+            @Override public void run() { showWallpaperOptions(); }
+        });
+        addMenuRow(list, "Restore Tabs on Startup: "
+                        + onOff(prefs.getBoolean("restore_tabs", true)),
+                "Reopen your tabs when FUR-B starts", new Runnable() {
+            @Override public void run() {
+                prefs.edit().putBoolean("restore_tabs",
+                        !prefs.getBoolean("restore_tabs", true)).apply();
+                showSettings();
+            }
+        });
+        addMenuRow(list, "Downloads", "Open the system Downloads list", new Runnable() {
+            @Override public void run() {
+                try {
+                    startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this,
+                            "Downloads are in your Downloads folder",
+                            Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+
+        sectionLabel(list, "PRIVACY");
+        addMenuRow(list, "Privacy Dashboard",
+                totalBlockedCount + " ads/trackers blocked in total",
+                new Runnable() {
+            @Override public void run() { showPrivacyDashboard(); }
+        });
+        addMenuRow(list, "Ad & Tracker Blocking: " + onOff(adBlockEnabled), null,
+                new Runnable() {
+            @Override public void run() {
+                adBlockEnabled = !adBlockEnabled;
+                prefs.edit().putBoolean("adblock", adBlockEnabled).apply();
+                refreshHomeViews();
+                showSettings();
+            }
+        });
+        addMenuRow(list, "Clear Data on Exit: "
+                        + onOff(prefs.getBoolean("clear_on_exit", false)),
+                "History, cookies and open tabs, when FUR-B closes normally",
+                new Runnable() {
+            @Override public void run() {
+                prefs.edit().putBoolean("clear_on_exit",
+                        !prefs.getBoolean("clear_on_exit", false)).apply();
+                showSettings();
+            }
+        });
+
+        sectionLabel(list, "ABOUT");
+        TextView about = sheetRow("FUR-B 2.0.0",
+                "Fast. Private. Beautiful. All settings and data stay on this device.");
+        list.addView(about);
+    }
+
+    private void showTextSizePicker() {
+        LinearLayout sheet = overlaySheet("Text Size");
+        LinearLayout list = sheetList(sheet, 330);
+        final int[] sizes = {85, 100, 115, 130, 150};
+        final String[] labels = {"Small", "Normal", "Large", "Extra Large", "Huge"};
+        int current = prefs.getInt("text_zoom", 100);
+        for (int i = 0; i < sizes.length; i++) {
+            final int size = sizes[i];
+            addMenuRow(list, (size == current ? "●  " : "○  ") + labels[i],
+                    size + "%", new Runnable() {
+                @Override public void run() {
+                    prefs.edit().putInt("text_zoom", size).apply();
+                    for (Tab t : tabs) t.webView.getSettings().setTextZoom(size);
+                    Toast.makeText(MainActivity.this,
+                            "Text size " + size + "%", Toast.LENGTH_SHORT).show();
+                    showSettings();
+                }
+            });
+        }
+        TextView note = text("Applies to web pages right away. Some sites "
+                + "fix their own text size and may not change.",
+                11.5f, MUTED, false);
+        note.setPadding(dp(4), dp(8), dp(4), dp(4));
+        list.addView(note);
+    }
+
+    // ---------- Part 2: Reader, Dark Web toggle, Translate, Collections ----------
+
+    private boolean isExtensionEnabled(String id) {
+        JSONArray items = loadExtensions();
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item != null && id.equals(item.optString("id"))) {
+                return item.optBoolean("enabled", false);
+            }
+        }
+        return false;
+    }
+
+    private void setExtensionEnabled(String id, boolean enabled) {
+        JSONArray items = loadExtensions();
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item != null && id.equals(item.optString("id"))) {
+                try { item.put("enabled", enabled); } catch (Exception ignored) { }
+            }
+        }
+        saveSaved("extensions", items);
+    }
+
+    private void showReaderMode() {
+        final Tab t = currentTab();
+        if (t == null || t.isHome) {
+            Toast.makeText(this, "Open an article page first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, "Preparing Reader Mode...", Toast.LENGTH_SHORT).show();
+        String js = "(function(){try{"
+                + "var root=document.querySelector('article')||document.querySelector('main')||document.body;"
+                + "var clone=root.cloneNode(true);"
+                + "clone.querySelectorAll('script,style,nav,footer,header,aside,form,iframe,noscript,svg,button')"
+                + ".forEach(function(e){e.remove()});"
+                + "var parts=[];"
+                + "clone.querySelectorAll('h1,h2,h3,p,li,blockquote,pre').forEach(function(e){"
+                + "var tx=(e.innerText||e.textContent||'').replace(/\\s+/g,' ').trim();"
+                + "var min=e.tagName.charAt(0)=='H'?3:40;"
+                + "if(tx.length>=min&&parts.indexOf(tx)<0)parts.push(tx)});"
+                + "var body=parts.join('\\n\\n');"
+                + "if(body.length<200){body=(clone.innerText||clone.textContent||'')"
+                + ".replace(/\\n{3,}/g,'\\n\\n').trim()}"
+                + "return JSON.stringify({title:document.title||'',text:body,url:location.href});"
+                + "}catch(e){return JSON.stringify({title:document.title||'',text:'',url:location.href})}})()";
+        t.webView.evaluateJavascript(js, new ValueCallback<String>() {
+            @Override public void onReceiveValue(String value) {
+                try {
+                    String json = new JSONArray("[" + value + "]").optString(0, "");
+                    JSONObject data = new JSONObject(json);
+                    String body = data.optString("text", "").trim();
+                    if (body.length() < 200) {
+                        Toast.makeText(MainActivity.this,
+                                "Not enough readable text on this page for Reader Mode",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    String title = data.optString("title", t.title);
+                    if (title.trim().length() == 0) title = t.title;
+                    showReader(title.trim(), body, data.optString("url", t.url));
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this,
+                            "Reader Mode could not read this page", Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+    }
+
+    private void showReader(final String title, final String body, final String url) {
+        final boolean dark = prefs.getBoolean("reader_dark", false);
+        final int size = Math.max(14, Math.min(24, prefs.getInt("reader_text_size", 17)));
+        LinearLayout sheet = overlaySheet("Reader Mode");
+        sheet.setBackground(rounded(dark ? 0xFF0D1117 : Color.WHITE, 20));
+
+        TextView heading = text(title, 20, dark ? Color.WHITE : INK, true);
+        heading.setPadding(dp(2), 0, dp(2), dp(4));
+        sheet.addView(heading);
+        TextView source = text(url, 11.5f, dark ? 0xFF9FB3C8 : MUTED, false);
+        source.setSingleLine(true);
+        source.setPadding(dp(2), 0, dp(2), dp(10));
+        sheet.addView(source);
+
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.HORIZONTAL);
+        String[] labels = {"A-", "A+", dark ? "Light" : "Dark", "Share", "Close"};
+        for (int i = 0; i < labels.length; i++) {
+            final int action = i;
+            TextView button = sheetRow(labels[i], null);
+            button.setGravity(Gravity.CENTER);
+            button.setTextColor(dark ? Color.WHITE : INK);
+            button.setBackground(rounded(dark ? 0xFF1B2635 : BG, 12));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.setMargins(i == 0 ? 0 : dp(3), 0, i == labels.length - 1 ? 0 : dp(3), dp(8));
+            button.setLayoutParams(lp);
+            button.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (action == 0) {
+                        prefs.edit().putInt("reader_text_size", Math.max(14, size - 1)).apply();
+                        showReader(title, body, url);
+                    } else if (action == 1) {
+                        prefs.edit().putInt("reader_text_size", Math.min(24, size + 1)).apply();
+                        showReader(title, body, url);
+                    } else if (action == 2) {
+                        prefs.edit().putBoolean("reader_dark", !dark).apply();
+                        showReader(title, body, url);
+                    } else if (action == 3) {
+                        Intent share = new Intent(Intent.ACTION_SEND);
+                        share.setType("text/plain");
+                        share.putExtra(Intent.EXTRA_SUBJECT, title);
+                        share.putExtra(Intent.EXTRA_TEXT, title + "\n" + url + "\n\n" + body);
+                        try {
+                            startActivity(Intent.createChooser(share, "Share article"));
+                        } catch (ActivityNotFoundException e) {
+                            Toast.makeText(MainActivity.this, "No app to share with",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    } else {
+                        hideOverlay();
+                    }
+                }
+            });
+            controls.addView(button);
+        }
+        sheet.addView(controls);
+
+        ScrollView scroll = new ScrollView(this);
+        TextView article = text(body, size, dark ? 0xFFE6EDF3 : INK, false);
+        article.setLineSpacing(dp(4), 1.25f);
+        article.setTextIsSelectable(true);
+        article.setPadding(dp(4), dp(4), dp(4), dp(20));
+        scroll.addView(article);
+        sheet.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(430)));
+    }
+
+    private void showTranslatePicker() {
+        final Tab t = currentTab();
+        if (t == null || t.isHome || t.url == null || !t.url.startsWith("http")) {
+            Toast.makeText(this, "Open a web page first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String[][] languages = {
+            {"Bangla", "bn"}, {"English", "en"}, {"Hindi", "hi"}, {"Urdu", "ur"},
+            {"Arabic", "ar"}, {"Spanish", "es"}, {"French", "fr"}, {"German", "de"},
+            {"Japanese", "ja"}, {"Korean", "ko"}, {"Chinese (Simplified)", "zh-CN"},
+            {"Russian", "ru"}, {"Portuguese", "pt"}, {"Indonesian", "id"}, {"Turkish", "tr"}
+        };
+        LinearLayout sheet = overlaySheet("Translate Page");
+        TextView note = text("Opens a translated copy in a new tab through Google Translate. "
+                + "Your original tab stays unchanged. Some sites may block translation.",
+                12, MUTED, false);
+        note.setPadding(dp(2), 0, dp(2), dp(12));
+        sheet.addView(note);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list);
+        sheet.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(380)));
+        for (int i = 0; i < languages.length; i++) {
+            final String name = languages[i][0];
+            final String code = languages[i][1];
+            TextView row = sheetRow(name, null);
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    String translated = translatedUrl(t.url, code);
+                    if (translated == null) {
+                        Toast.makeText(MainActivity.this,
+                                "This page cannot be translated", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    hideOverlay();
+                    newTab(translated, t.isPrivate);
+                    showTab(tabs.size() - 1);
+                    Toast.makeText(MainActivity.this,
+                            "Translating to " + name + "...", Toast.LENGTH_SHORT).show();
+                }
+            });
+            list.addView(row);
+        }
+    }
+
+    private String translatedUrl(String pageUrl, String languageCode) {
+        try {
+            Uri uri = Uri.parse(pageUrl);
+            String host = uri.getHost();
+            if (host == null || host.length() == 0) return null;
+            String translatedHost = host.replace("-", "--").replace(".", "-")
+                    + ".translate.goog";
+            Uri.Builder builder = new Uri.Builder()
+                    .scheme("https")
+                    .authority(translatedHost)
+                    .path(uri.getPath() == null || uri.getPath().length() == 0
+                            ? "/" : uri.getPath());
+            if (uri.getQuery() != null && uri.getQuery().length() > 0) {
+                builder.encodedQuery(uri.getQuery());
+            }
+            builder.appendQueryParameter("_x_tr_sl", "auto");
+            builder.appendQueryParameter("_x_tr_tl", languageCode);
+            builder.appendQueryParameter("_x_tr_hl", "en");
+            return builder.build().toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // Collections are stored only on this device (SharedPreferences).
+    // Shape: [{id, name, created, items:[{title, url, added}]}]
+
+    private JSONArray loadCollections() {
+        return loadSaved("collections");
+    }
+
+    private int collectionCount() {
+        return loadCollections().length();
+    }
+
+    private void showCollections() {
+        final JSONArray collections = loadCollections();
+        LinearLayout sheet = overlaySheet("Collections");
+        TextView note = text("Save pages into named collections, kept on this device. "
+                + "Tap a collection to open it. Long-press to delete it.",
+                12, MUTED, false);
+        note.setPadding(dp(2), 0, dp(2), dp(12));
+        sheet.addView(note);
+
+        TextView add = sheetRow("+  New Collection", null);
+        add.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showNewCollectionDialog(null);
+            }
+        });
+        sheet.addView(add);
+
+        if (collections.length() == 0) {
+            TextView empty = text("No collections yet. Create one, then use "
+                    + "Menu > Add to Collection on any page.",
+                    13.5f, MUTED, false);
+            empty.setPadding(dp(4), dp(8), dp(4), dp(14));
+            sheet.addView(empty);
+            return;
+        }
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list);
+        sheet.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(340)));
+        for (int i = 0; i < collections.length(); i++) {
+            final int index = i;
+            JSONObject collection = collections.optJSONObject(i);
+            if (collection == null) continue;
+            JSONArray items = collection.optJSONArray("items");
+            int count = items == null ? 0 : items.length();
+            TextView row = sheetRow(collection.optString("name", "Collection"),
+                    count + (count == 1 ? " page" : " pages"));
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { showCollectionDetail(index); }
+            });
+            row.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override public boolean onLongClick(View v) {
+                    confirmDeleteCollection(index);
+                    return true;
+                }
+            });
+            list.addView(row);
+        }
+    }
+
+    private void showNewCollectionDialog(final String[] pageToAdd) {
+        final EditText input = new EditText(this);
+        input.setHint("Collection name, e.g. Study, News, Shopping");
+        input.setSingleLine(true);
+        new AlertDialog.Builder(this)
+                .setTitle("New Collection")
+                .setView(input)
+                .setPositiveButton("Create",
+                        new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        String name = input.getText().toString().trim();
+                        if (name.length() == 0) {
+                            Toast.makeText(MainActivity.this,
+                                    "Give the collection a name", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        try {
+                            JSONArray collections = loadCollections();
+                            JSONObject collection = new JSONObject();
+                            collection.put("id", "col-" + System.currentTimeMillis());
+                            collection.put("name", name);
+                            collection.put("created", System.currentTimeMillis());
+                            collection.put("items", new JSONArray());
+                            collections.put(collection);
+                            saveSaved("collections", collections);
+                            int index = collections.length() - 1;
+                            if (pageToAdd != null) {
+                                addPageToCollection(index, pageToAdd[0], pageToAdd[1]);
+                            } else {
+                                Toast.makeText(MainActivity.this,
+                                        "Collection created: " + name,
+                                        Toast.LENGTH_SHORT).show();
+                                showCollectionDetail(index);
+                            }
+                        } catch (Exception e) {
+                            Toast.makeText(MainActivity.this,
+                                    "Could not create collection", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showAddToCollection() {
+        Tab t = currentTab();
+        if (t == null || t.isHome || t.url == null || !t.url.startsWith("http")) {
+            Toast.makeText(this, "Open a web page first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (t.isPrivate) {
+            Toast.makeText(this, "Pages from private tabs are not saved to Collections",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        final String[] page = {t.title, t.url};
+        final JSONArray collections = loadCollections();
+        LinearLayout sheet = overlaySheet("Add to Collection");
+        TextView current = text(t.title + "\n" + t.url, 12.5f, MUTED, false);
+        current.setPadding(dp(2), 0, dp(2), dp(12));
+        sheet.addView(current);
+        TextView add = sheetRow("+  New Collection", "Create one and add this page");
+        add.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showNewCollectionDialog(page); }
+        });
+        sheet.addView(add);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list);
+        sheet.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(300)));
+        for (int i = 0; i < collections.length(); i++) {
+            final int index = i;
+            JSONObject collection = collections.optJSONObject(i);
+            if (collection == null) continue;
+            JSONArray items = collection.optJSONArray("items");
+            int count = items == null ? 0 : items.length();
+            TextView row = sheetRow(collection.optString("name", "Collection"),
+                    count + (count == 1 ? " page" : " pages"));
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    addPageToCollection(index, page[0], page[1]);
+                }
+            });
+            list.addView(row);
+        }
+    }
+
+    private void addPageToCollection(int index, String title, String url) {
+        try {
+            JSONArray collections = loadCollections();
+            JSONObject collection = collections.optJSONObject(index);
+            if (collection == null) return;
+            JSONArray items = collection.optJSONArray("items");
+            if (items == null) {
+                items = new JSONArray();
+                collection.put("items", items);
+            }
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item != null && url.equals(item.optString("url"))) {
+                    Toast.makeText(this, "Already in " + collection.optString("name"),
+                            Toast.LENGTH_SHORT).show();
+                    showCollectionDetail(index);
+                    return;
+                }
+            }
+            JSONObject item = new JSONObject();
+            item.put("title", title == null || title.trim().length() == 0 ? url : title.trim());
+            item.put("url", url);
+            item.put("added", System.currentTimeMillis());
+            items.put(item);
+            saveSaved("collections", collections);
+            Toast.makeText(this, "Added to " + collection.optString("name"),
+                    Toast.LENGTH_SHORT).show();
+            showCollectionDetail(index);
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not add page", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void showCollectionDetail(final int index) {
+        JSONArray collections = loadCollections();
+        JSONObject collection = collections.optJSONObject(index);
+        if (collection == null) {
+            showCollections();
+            return;
+        }
+        final String name = collection.optString("name", "Collection");
+        JSONArray items = collection.optJSONArray("items");
+        final int count = items == null ? 0 : items.length();
+        LinearLayout sheet = overlaySheet(name);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        String[] labels = {"Add Page", "Open All", "Rename", "Delete"};
+        for (int i = 0; i < labels.length; i++) {
+            final int action = i;
+            TextView button = sheetRow(labels[i], null);
+            button.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.setMargins(i == 0 ? 0 : dp(3), 0, i == labels.length - 1 ? 0 : dp(3), dp(8));
+            button.setLayoutParams(lp);
+            button.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (action == 0) {
+                        Tab t = currentTab();
+                        if (t == null || t.isHome || t.url == null
+                                || !t.url.startsWith("http")) {
+                            Toast.makeText(MainActivity.this,
+                                    "Open a web page first", Toast.LENGTH_SHORT).show();
+                        } else if (t.isPrivate) {
+                            Toast.makeText(MainActivity.this,
+                                    "Pages from private tabs are not saved to Collections",
+                                    Toast.LENGTH_LONG).show();
+                        } else {
+                            addPageToCollection(index, t.title, t.url);
+                        }
+                    } else if (action == 1) {
+                        openAllInCollection(index);
+                    } else if (action == 2) {
+                        showRenameCollectionDialog(index, name);
+                    } else {
+                        confirmDeleteCollection(index);
+                    }
+                }
+            });
+            actions.addView(button);
+        }
+        sheet.addView(actions);
+
+        if (count == 0) {
+            TextView empty = text("No pages yet. Open a page, then tap Add Page here "
+                    + "or Menu > Add to Collection.",
+                    13.5f, MUTED, false);
+            empty.setPadding(dp(4), dp(8), dp(4), dp(14));
+            sheet.addView(empty);
+            return;
+        }
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list);
+        sheet.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(360)));
+        for (int i = 0; i < count; i++) {
+            final int itemIndex = i;
+            JSONObject item = items.optJSONObject(i);
+            if (item == null) continue;
+            final String title = item.optString("title", "Page");
+            final String url = item.optString("url", "");
+            if (url.length() == 0) continue;
+            TextView row = sheetRow(title, url);
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    hideOverlay();
+                    loadInCurrentTab(url);
+                }
+            });
+            row.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override public boolean onLongClick(View v) {
+                    removeFromCollection(index, itemIndex);
+                    return true;
+                }
+            });
+            list.addView(row);
+        }
+        TextView hint = text("Long-press a page to remove it from this collection.",
+                11.5f, MUTED, false);
+        hint.setPadding(dp(4), dp(4), dp(4), 0);
+        sheet.addView(hint);
+    }
+
+    private void openAllInCollection(int index) {
+        JSONArray collections = loadCollections();
+        JSONObject collection = collections.optJSONObject(index);
+        if (collection == null) return;
+        JSONArray items = collection.optJSONArray("items");
+        if (items == null || items.length() == 0) {
+            Toast.makeText(this, "This collection is empty", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        int firstNewTab = tabs.size();
+        int opened = 0;
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null) continue;
+            String url = item.optString("url", "");
+            if (url.length() == 0) continue;
+            newTab(url, false);
+            opened++;
+        }
+        if (opened == 0) return;
+        hideOverlay();
+        showTab(firstNewTab);
+        Toast.makeText(this, opened + " pages opened in new tabs",
+                Toast.LENGTH_SHORT).show();
+    }
+
+    private void removeFromCollection(int index, int itemIndex) {
+        try {
+            JSONArray collections = loadCollections();
+            JSONObject collection = collections.optJSONObject(index);
+            if (collection == null) return;
+            JSONArray items = collection.optJSONArray("items");
+            if (items == null) return;
+            JSONArray next = new JSONArray();
+            for (int i = 0; i < items.length(); i++) {
+                if (i != itemIndex) next.put(items.opt(i));
+            }
+            collection.put("items", next);
+            saveSaved("collections", collections);
+            Toast.makeText(this, "Removed from collection", Toast.LENGTH_SHORT).show();
+            showCollectionDetail(index);
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not remove page", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void showRenameCollectionDialog(final int index, String currentName) {
+        final EditText input = new EditText(this);
+        input.setText(currentName);
+        input.setSingleLine(true);
+        input.setSelection(input.getText().length());
+        new AlertDialog.Builder(this)
+                .setTitle("Rename Collection")
+                .setView(input)
+                .setPositiveButton("Save",
+                        new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        String name = input.getText().toString().trim();
+                        if (name.length() == 0) {
+                            Toast.makeText(MainActivity.this,
+                                    "Give the collection a name", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        try {
+                            JSONArray collections = loadCollections();
+                            JSONObject collection = collections.optJSONObject(index);
+                            if (collection != null) {
+                                collection.put("name", name);
+                                saveSaved("collections", collections);
+                            }
+                            showCollectionDetail(index);
+                        } catch (Exception e) {
+                            Toast.makeText(MainActivity.this,
+                                    "Could not rename collection", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void confirmDeleteCollection(final int index) {
+        JSONArray collections = loadCollections();
+        JSONObject collection = collections.optJSONObject(index);
+        if (collection == null) return;
+        String name = collection.optString("name", "Collection");
+        new AlertDialog.Builder(this)
+                .setTitle("Delete Collection")
+                .setMessage("Delete \"" + name + "\" and its saved page list? "
+                        + "The web pages themselves are not affected.")
+                .setPositiveButton("Delete",
+                        new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        JSONArray current = loadCollections();
+                        JSONArray next = new JSONArray();
+                        for (int i = 0; i < current.length(); i++) {
+                            if (i != index) next.put(current.opt(i));
+                        }
+                        saveSaved("collections", next);
+                        Toast.makeText(MainActivity.this,
+                                "Collection deleted", Toast.LENGTH_SHORT).show();
+                        showCollections();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
     // ---------- Bookmarks, history, tab restore ----------
 
     private JSONArray loadSaved(String key) {
@@ -1448,7 +2841,10 @@ public class MainActivity extends Activity {
             JSONArray arr = new JSONArray();
             for (Tab t : tabs) {
                 if (t.isPrivate) continue;
-                arr.put(t.isHome ? HOME_URL : t.url);
+                JSONObject item = new JSONObject();
+                item.put("url", t.isHome ? HOME_URL : t.url);
+                item.put("group", t.group == null ? "" : t.group);
+                arr.put(item);
             }
             prefs.edit()
                     .putString("openTabs", arr.toString())
@@ -1462,8 +2858,12 @@ public class MainActivity extends Activity {
             JSONArray arr = new JSONArray(prefs.getString("openTabs", "[]"));
             if (arr.length() == 0) return false;
             for (int i = 0; i < arr.length() && i < 20; i++) {
-                String url = arr.optString(i, HOME_URL);
-                newTab(url == null || url.length() == 0 ? HOME_URL : url, false);
+                JSONObject item = arr.optJSONObject(i);
+                String url = item != null ? item.optString("url", HOME_URL)
+                        : arr.optString(i, HOME_URL);
+                Tab restored = newTab(url == null || url.length() == 0
+                        ? HOME_URL : url, false);
+                if (item != null) restored.group = item.optString("group", "");
             }
             currentIndex = Math.max(0, Math.min(
                     prefs.getInt("currentTab", 0), tabs.size() - 1));
@@ -1474,10 +2874,32 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (customFullscreenView != null) enterPip();
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode);
+        int visibility = isInPictureInPictureMode ? View.GONE : View.VISIBLE;
+        if (topBar != null) topBar.setVisibility(visibility);
+        if (bottomBar != null) bottomBar.setVisibility(visibility);
+        if (isInPictureInPictureMode) {
+            hideOverlay();
+            hideSuggestions();
+        }
+    }
+
+    @Override
     protected void onPause() {
         saveTabs();
+        prefs.edit().putInt("blocked_total", totalBlockedCount).apply();
         for (Tab t : tabs) {
             try { t.webView.onPause(); } catch (Exception ignored) { }
+        }
+        if (splitWebView != null) {
+            try { splitWebView.onPause(); } catch (Exception ignored) { }
         }
         super.onPause();
     }
@@ -1488,11 +2910,28 @@ public class MainActivity extends Activity {
         for (Tab t : tabs) {
             try { t.webView.onResume(); } catch (Exception ignored) { }
         }
+        if (splitWebView != null) {
+            try { splitWebView.onResume(); } catch (Exception ignored) { }
+        }
         updateChrome();
     }
 
     @Override
     protected void onDestroy() {
+        if (prefs != null && prefs.getBoolean("clear_on_exit", false)) {
+            try {
+                prefs.edit().remove("history").remove("openTabs")
+                        .putInt("blocked_total", totalBlockedCount).commit();
+                CookieManager.getInstance().removeAllCookies(null);
+                CookieManager.getInstance().flush();
+                WebStorage.getInstance().deleteAllData();
+                for (Tab t : tabs) {
+                    t.webView.clearCache(true);
+                    t.webView.clearHistory();
+                    t.webView.clearFormData();
+                }
+            } catch (Exception ignored) { }
+        }
         for (Tab t : tabs) {
             try {
                 t.webView.stopLoading();
@@ -1500,6 +2939,11 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) { }
         }
         tabs.clear();
+        if (splitWebView != null) {
+            try { splitWebView.stopLoading(); splitWebView.destroy(); }
+            catch (Exception ignored) { }
+            splitWebView = null;
+        }
         super.onDestroy();
     }
 
@@ -2241,8 +3685,8 @@ public class MainActivity extends Activity {
             GREEN = 0xFF10B981;
             CYAN = 0xFF06B6D4;
             DARK = 0xFF06231F;
-            BG = 0xFF06231F;
-            LINE = 0xFF134E4A;
+            BG = 0xFFEFF8F5;
+            LINE = 0xFFCDE8DF;
             HOME_TEXT = 0xFFFFFFFF;
             HOME_MUTED = 0xFFA7F3D0;
             TILE_BG = 0xFF0B3B34;
@@ -2254,8 +3698,8 @@ public class MainActivity extends Activity {
             GREEN = 0xFF22D3EE;
             CYAN = 0xFF818CF8;
             DARK = 0xFF050816;
-            BG = 0xFF050816;
-            LINE = 0xFF1E293B;
+            BG = 0xFFEEF1FB;
+            LINE = 0xFFD6DDF2;
             HOME_TEXT = 0xFFFFFFFF;
             HOME_MUTED = 0xFFBFDBFE;
             TILE_BG = 0xFF111827;
@@ -2268,8 +3712,8 @@ public class MainActivity extends Activity {
             GREEN = 0xFF22C55E;
             CYAN = 0xFF0891B2;
             DARK = 0xFF050D09;
-            BG = 0xFF050D09;
-            LINE = 0xFF14532D;
+            BG = 0xFFEFF7F1;
+            LINE = 0xFFCFE7D6;
             HOME_TEXT = 0xFFFFFFFF;
             HOME_MUTED = 0xFFB7E4C7;
             TILE_BG = 0xFF12291C;
@@ -2542,13 +3986,15 @@ public class MainActivity extends Activity {
                     Tab tab = tabs.get(i);
                     String title = tab.isHome ? "Home" : tab.title;
                     String url = tab.isHome ? "FUR-B home" : tab.url;
+                    String group = tab.group == null ? "" : tab.group;
                     if (query.length() > 0
                             && !title.toLowerCase().contains(query)
-                            && !url.toLowerCase().contains(query)) continue;
+                            && !url.toLowerCase().contains(query)
+                            && !group.toLowerCase().contains(query)) continue;
                     TextView row = sheetRow(
-                            (index == currentIndex ? "●  " : "○  ")
-                                    + (tab.isPrivate ? "Private · " : "") + title,
-                            url);
+                            (index == currentIndex ? "\u25cf  " : "\u25cb  ")
+                                    + (tab.isPrivate ? "Private \u00b7 " : "") + title,
+                            (group.length() > 0 ? group + " \u00b7 " : "") + url);
                     row.setOnClickListener(new View.OnClickListener() {
                         @Override public void onClick(View v) {
                             hideOverlay();
@@ -2573,6 +4019,364 @@ public class MainActivity extends Activity {
             @Override public void afterTextChanged(Editable e) { }
         });
         render.run();
+    }
+
+
+    // ---------- Part 4: onboarding, offline pages, screenshot,
+    // wallpaper, picture-in-picture ----------
+
+    private void showOnboarding(boolean firstRun) {
+        LinearLayout sheet = overlaySheet(firstRun ? "Welcome to FUR-B" : "Tips & Gestures");
+        LinearLayout list = sheetList(sheet, 430);
+        String[][] tips = {
+            {"Swipe the address bar", "Swipe left or right on the address bar or bottom toolbar to switch tabs."},
+            {"Pull to refresh", "At the top of a page, pull down and release to reload it."},
+            {"Tab groups", "Open Tabs and long-press any tab to put it in a group, like Study or News."},
+            {"Search suggestions", "Start typing and FUR-B shows history, bookmarks and web suggestions in a floating card."},
+            {"Extensions", "Menu > Extensions: built-in tools plus your own JS/CSS extensions, from code or a URL."},
+            {"Privacy", "Menu > Privacy Dashboard shows blocked ads/trackers and clear-data controls. Private tabs save no history."},
+            {"Themes", "Pulse, River Flow and Orbit rotate each launch. Change them any time in Menu > Theme."},
+            {"Save & share", "Save pages offline, take screenshots, set a home wallpaper and use picture-in-picture from the menu."}
+        };
+        for (String[] tip : tips) {
+            list.addView(sheetRow(tip[0], tip[1]));
+        }
+        TextView done = sheetRow(firstRun ? "Get Started" : "Close", null);
+        done.setGravity(Gravity.CENTER);
+        done.setTextColor(Color.WHITE);
+        done.setBackground(rounded(GREEN, 12));
+        done.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { hideOverlay(); }
+        });
+        sheet.addView(done);
+    }
+
+    private JSONArray loadOfflinePages() {
+        try {
+            return new JSONArray(prefs.getString("offline_pages", "[]"));
+        } catch (Exception e) {
+            return new JSONArray();
+        }
+    }
+
+    private int offlinePageCount() {
+        return loadOfflinePages().length();
+    }
+
+    private void savePageOffline() {
+        final Tab t = currentTab();
+        if (t == null || t.isHome) {
+            Toast.makeText(this, "Open a web page first, then save it offline",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (t.isPrivate) {
+            Toast.makeText(this,
+                    "Private pages are not saved. Open it in a normal tab to save offline.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            File dir = new File(getFilesDir(), "offline");
+            if (!dir.exists()) dir.mkdirs();
+            String safe = t.title.replaceAll("[^A-Za-z0-9 _-]", "").trim();
+            if (safe.length() == 0) safe = "page";
+            if (safe.length() > 40) safe = safe.substring(0, 40);
+            final File file = new File(dir,
+                    safe + "-" + System.currentTimeMillis() + ".mht");
+            final String title = t.title;
+            final String url = t.url;
+            Toast.makeText(this, "Saving page offline...", Toast.LENGTH_SHORT).show();
+            t.webView.saveWebArchive(file.getAbsolutePath(), false,
+                    new ValueCallback<String>() {
+                @Override public void onReceiveValue(String savedPath) {
+                    if (savedPath == null) {
+                        Toast.makeText(MainActivity.this,
+                                "Could not save this page offline",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    try {
+                        JSONArray pages = loadOfflinePages();
+                        JSONObject item = new JSONObject();
+                        item.put("title", title);
+                        item.put("url", url);
+                        item.put("file", file.getAbsolutePath());
+                        item.put("time", System.currentTimeMillis());
+                        pages.put(item);
+                        prefs.edit().putString("offline_pages", pages.toString()).apply();
+                    } catch (Exception ignored) { }
+                    Toast.makeText(MainActivity.this,
+                            "Saved offline. Find it in Menu > Saved Pages.",
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not save this page offline",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void showSavedPages() {
+        final JSONArray pages = loadOfflinePages();
+        LinearLayout sheet = overlaySheet("Saved Pages");
+        if (pages.length() == 0) {
+            TextView empty = text("No saved pages yet. Open a page and use "
+                    + "Menu > Save Page Offline to read it without internet.",
+                    13, MUTED, false);
+            empty.setPadding(dp(4), dp(6), dp(4), dp(10));
+            sheet.addView(empty);
+            return;
+        }
+        LinearLayout list = sheetList(sheet, 420);
+        for (int i = pages.length() - 1; i >= 0; i--) {
+            final int index = i;
+            JSONObject item = pages.optJSONObject(i);
+            if (item == null) continue;
+            final String title = item.optString("title", "Saved page");
+            final String filePath = item.optString("file", "");
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(rounded(BG, 12));
+            row.setPadding(dp(12), dp(10), dp(6), dp(10));
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowLp.setMargins(0, 0, 0, dp(7));
+            row.setLayoutParams(rowLp);
+            LinearLayout labels = new LinearLayout(this);
+            labels.setOrientation(LinearLayout.VERTICAL);
+            TextView titleView = text(title, 14, INK, true);
+            titleView.setSingleLine(true);
+            TextView detail = text("Offline copy of " + item.optString("url", ""),
+                    11.5f, MUTED, false);
+            detail.setSingleLine(true);
+            labels.addView(titleView);
+            labels.addView(detail);
+            row.addView(labels, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView delete = iconButton("\u00d7", 20);
+            delete.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    try {
+                        new File(filePath).delete();
+                        JSONArray next = new JSONArray();
+                        for (int j = 0; j < pages.length(); j++) {
+                            if (j != index) next.put(pages.get(j));
+                        }
+                        prefs.edit().putString("offline_pages", next.toString()).apply();
+                    } catch (Exception ignored) { }
+                    showSavedPages();
+                }
+            });
+            row.addView(delete);
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    File file = new File(filePath);
+                    if (!file.exists()) {
+                        Toast.makeText(MainActivity.this,
+                                "This saved copy is missing. Save the page again.",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    hideOverlay();
+                    Tab t = currentTab();
+                    if (t == null) return;
+                    t.isHome = false;
+                    t.title = title;
+                    t.url = Uri.fromFile(file).toString();
+                    updateTabUi(t);
+                    t.webView.loadUrl(t.url);
+                    updateChrome();
+                }
+            });
+            list.addView(row);
+        }
+        TextView note = text("Saved pages stay on this device only. "
+                + "Some sites save without all images or video.",
+                11.5f, MUTED, false);
+        note.setPadding(dp(4), dp(8), dp(4), dp(4));
+        list.addView(note);
+    }
+
+    private void takeScreenshot() {
+        uiHandler.postDelayed(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (root.getWidth() == 0 || root.getHeight() == 0) return;
+                    Bitmap bitmap = Bitmap.createBitmap(root.getWidth(),
+                            root.getHeight(), Bitmap.Config.ARGB_8888);
+                    Canvas canvas = new Canvas(bitmap);
+                    root.draw(canvas);
+                    String name = "FUR-B-" + System.currentTimeMillis() + ".png";
+                    Uri savedUri = null;
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        ContentValues values = new ContentValues();
+                        values.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                        values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+                        values.put(MediaStore.Images.Media.RELATIVE_PATH,
+                                Environment.DIRECTORY_PICTURES + "/FUR-B");
+                        values.put(MediaStore.Images.Media.IS_PENDING, 1);
+                        savedUri = getContentResolver().insert(
+                                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                        if (savedUri != null) {
+                            OutputStream out = getContentResolver()
+                                    .openOutputStream(savedUri);
+                            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+                            out.close();
+                            values.clear();
+                            values.put(MediaStore.Images.Media.IS_PENDING, 0);
+                            getContentResolver().update(savedUri, values, null, null);
+                        }
+                    } else {
+                        File dir = new File(getExternalFilesDir(
+                                Environment.DIRECTORY_PICTURES), "FUR-B");
+                        if (!dir.exists()) dir.mkdirs();
+                        File file = new File(dir, name);
+                        FileOutputStream out = new FileOutputStream(file);
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+                        out.close();
+                    }
+                    bitmap.recycle();
+                    Toast.makeText(MainActivity.this,
+                            "Screenshot saved to Pictures/FUR-B",
+                            Toast.LENGTH_LONG).show();
+                    if (savedUri != null) {
+                        Intent share = new Intent(Intent.ACTION_SEND);
+                        share.setType("image/png");
+                        share.putExtra(Intent.EXTRA_STREAM, savedUri);
+                        share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        try {
+                            startActivity(Intent.createChooser(share, "Share screenshot"));
+                        } catch (Exception ignored) { }
+                    }
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this,
+                            "Could not take a screenshot", Toast.LENGTH_LONG).show();
+                }
+            }
+        }, 280);
+    }
+
+    private File wallpaperFile() {
+        return new File(getFilesDir(), "wallpaper.jpg");
+    }
+
+    private Bitmap loadWallpaperBitmap() {
+        if (wallpaperBitmap != null) return wallpaperBitmap;
+        File file = wallpaperFile();
+        if (!file.exists()) return null;
+        try {
+            wallpaperBitmap = BitmapFactory.decodeFile(file.getAbsolutePath());
+        } catch (Exception e) {
+            wallpaperBitmap = null;
+        }
+        return wallpaperBitmap;
+    }
+
+    private void showWallpaperOptions() {
+        if (!wallpaperFile().exists()) {
+            pickWallpaper();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Home Wallpaper")
+                .setItems(new String[]{"Change photo", "Remove wallpaper"},
+                        new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int which) {
+                        if (which == 0) {
+                            pickWallpaper();
+                        } else {
+                            wallpaperFile().delete();
+                            wallpaperBitmap = null;
+                            refreshHomeViews();
+                            Toast.makeText(MainActivity.this,
+                                    "Wallpaper removed", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void pickWallpaper() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("image/*");
+        try {
+            startActivityForResult(intent, WALLPAPER_REQUEST);
+        } catch (Exception e) {
+            Toast.makeText(this, "No photo picker available on this device",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void saveWallpaper(Uri uri) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                boolean ok = false;
+                try {
+                    InputStream in = getContentResolver().openInputStream(uri);
+                    BitmapFactory.Options bounds = new BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    BitmapFactory.decodeStream(in, null, bounds);
+                    in.close();
+                    int sample = 1;
+                    while (bounds.outWidth / sample > 1440
+                            || bounds.outHeight / sample > 2560) {
+                        sample *= 2;
+                    }
+                    BitmapFactory.Options options = new BitmapFactory.Options();
+                    options.inSampleSize = sample;
+                    in = getContentResolver().openInputStream(uri);
+                    Bitmap bitmap = BitmapFactory.decodeStream(in, null, options);
+                    in.close();
+                    if (bitmap != null) {
+                        FileOutputStream out = new FileOutputStream(wallpaperFile());
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out);
+                        out.close();
+                        bitmap.recycle();
+                        ok = true;
+                    }
+                } catch (Exception ignored) { }
+                final boolean success = ok;
+                uiHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (success) {
+                            wallpaperBitmap = null;
+                            refreshHomeViews();
+                            Toast.makeText(MainActivity.this,
+                                    "Wallpaper set on the home page",
+                                    Toast.LENGTH_LONG).show();
+                        } else {
+                            Toast.makeText(MainActivity.this,
+                                    "Could not use that photo as wallpaper",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void enterPip() {
+        if (Build.VERSION.SDK_INT < 26) {
+            Toast.makeText(this,
+                    "Picture-in-Picture needs Android 8 or newer",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            PictureInPictureParams params = new PictureInPictureParams.Builder()
+                    .setAspectRatio(new Rational(16, 9))
+                    .build();
+            enterPictureInPictureMode(params);
+        } catch (Exception e) {
+            Toast.makeText(this,
+                    "Picture-in-Picture is not available right now",
+                    Toast.LENGTH_LONG).show();
+        }
     }
 
     // ---------- AI Chat (DuckDuckGo AI) + Developer Tools ----------
@@ -2726,6 +4530,1400 @@ public class MainActivity extends Activity {
             }
         });
         sheet.addView(runRow);
+    }
+
+    // ---------- Split Screen ----------
+    // A second page in a resizable bottom pane, above the current tab.
+    // Drag the divider to resize. The split page has its own back,
+    // forward, reload and address; it can be promoted to a full tab.
+
+    private void showSplitPicker() {
+        if (splitWebView != null && splitPane.getVisibility() == View.VISIBLE) {
+            closeSplit();
+            Toast.makeText(this, "Split Screen closed", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        LinearLayout sheet = overlaySheet("Split Screen");
+        TextView note = text("Open a second page below the current tab. "
+                + "Drag the divider to resize it. Split pages are not "
+                + "added to history.", 12, MUTED, false);
+        note.setPadding(dp(2), 0, dp(2), dp(12));
+        sheet.addView(note);
+        LinearLayout list = sheetList(sheet, 360);
+        Tab cur = currentTab();
+        if (cur != null && !cur.isHome && cur.url != null
+                && cur.url.startsWith("http")) {
+            final String url = cur.url;
+            addMenuRow(list, "This Page Again", cur.title, new Runnable() {
+                @Override public void run() { openSplit(url); }
+            });
+        }
+        for (int i = 0; i < tabs.size(); i++) {
+            if (i == currentIndex) continue;
+            Tab t = tabs.get(i);
+            if (t.isHome || t.url == null || !t.url.startsWith("http")) continue;
+            final String url = t.url;
+            addMenuRow(list, t.title, url, new Runnable() {
+                @Override public void run() { openSplit(url); }
+            });
+        }
+        addMenuRow(list, "Enter Address or Search", null, new Runnable() {
+            @Override public void run() { showSplitAddressDialog(""); }
+        });
+    }
+
+    private void showSplitAddressDialog(String prefill) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(8), dp(20), dp(4));
+        final EditText input = dialogField(form, "Search or enter address", false);
+        input.setText(prefill);
+        new AlertDialog.Builder(this)
+                .setTitle("Split Screen")
+                .setView(form)
+                .setPositiveButton("Open", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        String value = input.getText().toString().trim();
+                        if (value.length() == 0) return;
+                        String url = normalize(value);
+                        if (splitWebView != null
+                                && splitPane.getVisibility() == View.VISIBLE) {
+                            splitWebView.loadUrl(upgradeHttps(url));
+                        } else {
+                            openSplit(url);
+                        }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private TextView splitHeaderButton(String label, String description) {
+        TextView t = text(label, 17, Color.WHITE, true);
+        t.setGravity(Gravity.CENTER);
+        t.setContentDescription(description);
+        t.setPadding(dp(9), dp(7), dp(9), dp(7));
+        return t;
+    }
+
+    private void openSplit(String url) {
+        hideOverlay();
+        if (splitWebView != null) {
+            splitPane.setVisibility(View.VISIBLE);
+            splitWebView.loadUrl(upgradeHttps(url));
+            splitFocused = true;
+            return;
+        }
+        Tab cur = currentTab();
+        boolean priv = cur != null && cur.isPrivate;
+        try {
+            CookieManager.getInstance().setAcceptCookie(!priv);
+        } catch (Exception ignored) { }
+
+        splitPane.removeAllViews();
+        // Drag divider.
+        TextView handle = text("━", 12, MUTED, true);
+        handle.setGravity(Gravity.CENTER);
+        handle.setBackgroundColor(CHROME_BG);
+        handle.setPadding(0, dp(3), 0, dp(1));
+        handle.setContentDescription("Drag to resize split screen");
+        handle.setOnTouchListener(new View.OnTouchListener() {
+            private float startY;
+            private int startHeight;
+            @Override public boolean onTouch(View v, MotionEvent e) {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    startY = e.getRawY();
+                    startHeight = splitPane.getHeight();
+                    return true;
+                }
+                if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                    int max = stageView.getHeight() - dp(150);
+                    int height = startHeight + (int) (startY - e.getRawY());
+                    height = Math.max(dp(190), Math.min(height, Math.max(dp(190), max)));
+                    FrameLayout.LayoutParams lp =
+                            (FrameLayout.LayoutParams) splitPane.getLayoutParams();
+                    lp.height = height;
+                    splitPane.setLayoutParams(lp);
+                    return true;
+                }
+                return e.getAction() == MotionEvent.ACTION_UP;
+            }
+        });
+        splitPane.addView(handle, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setBackgroundColor(priv ? PRIVATE_BG : CHROME_BG);
+        header.setPadding(dp(4), dp(2), dp(4), dp(5));
+        TextView back = splitHeaderButton("‹", "Split back");
+        TextView forward = splitHeaderButton("›", "Split forward");
+        TextView reload = splitHeaderButton("⟳", "Split reload");
+        splitTitle = text("Split Screen", 12.5f, Color.WHITE, true);
+        splitTitle.setSingleLine(false);
+        splitTitle.setMaxLines(2);
+        splitTitle.setPadding(dp(6), 0, dp(6), 0);
+        TextView promote = splitHeaderButton("↗", "Open split page in a tab");
+        TextView close = splitHeaderButton("✕", "Close split screen");
+        header.addView(back);
+        header.addView(forward);
+        header.addView(reload);
+        header.addView(splitTitle, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(promote);
+        header.addView(close);
+        splitPane.addView(header, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        splitWebView = new WebView(this);
+        WebSettings s = splitWebView.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        s.setAllowFileAccess(true);
+        s.setAllowContentAccess(true);
+        s.setLoadWithOverviewMode(true);
+        s.setUseWideViewPort(true);
+        s.setSupportZoom(true);
+        s.setBuiltInZoomControls(true);
+        s.setDisplayZoomControls(false);
+        s.setLoadsImagesAutomatically(!prefs.getBoolean("data_saver", false));
+        s.setTextZoom(prefs.getInt("text_zoom", 100));
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        if (Build.VERSION.SDK_INT >= 26) s.setSafeBrowsingEnabled(true);
+        String ua = WebSettings.getDefaultUserAgent(this);
+        s.setUserAgentString(desktopMode
+                ? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                        + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 FUR-B/1.0"
+                : ua + " FUR-B/1.0");
+        try {
+            CookieManager.getInstance().setAcceptThirdPartyCookies(splitWebView,
+                    !priv && !prefs.getBoolean("block_3p_cookies", false));
+        } catch (Exception ignored) { }
+        splitWebView.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent e) {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) splitFocused = true;
+                return false;
+            }
+        });
+        splitWebView.setDownloadListener(new DownloadListener() {
+            @Override public void onDownloadStart(String u, String agent,
+                    String disposition, String mime, long length) {
+                startDownload(u, agent, disposition, mime);
+            }
+        });
+        splitWebView.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView view,
+                    WebResourceRequest request) {
+                return splitHandleNavigation(request.getUrl());
+            }
+            @SuppressWarnings("deprecation")
+            @Override public boolean shouldOverrideUrlLoading(WebView view, String u) {
+                return splitHandleNavigation(Uri.parse(u));
+            }
+            @Override public WebResourceResponse shouldInterceptRequest(WebView view,
+                    WebResourceRequest request) {
+                if (adBlockEnabled && isBlockedHost(request.getUrl().getHost())) {
+                    blockedCount++;
+                    totalBlockedCount++;
+                    return new WebResourceResponse("text/plain", "utf-8",
+                            new ByteArrayInputStream(new byte[0]));
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+            @Override public void onPageFinished(WebView view, String u) {
+                if (splitTitle != null) {
+                    String title = view.getTitle();
+                    splitTitle.setText((title == null || title.trim().length() == 0
+                            ? "Split Screen" : title.trim()) + "\n" + u);
+                }
+            }
+        });
+        splitWebView.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onShowFileChooser(WebView view,
+                    ValueCallback<Uri[]> callback, FileChooserParams params) {
+                filePathCallback = callback;
+                Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                try {
+                    startActivityForResult(Intent.createChooser(intent, "Choose a file"),
+                            FILE_CHOOSER_REQUEST);
+                } catch (ActivityNotFoundException e) {
+                    filePathCallback = null;
+                    Toast.makeText(MainActivity.this, "No file picker available",
+                            Toast.LENGTH_SHORT).show();
+                    return false;
+                }
+                return true;
+            }
+            @Override public void onShowCustomView(View view, CustomViewCallback callback) {
+                showFullscreen(view, callback);
+            }
+            @Override public void onHideCustomView() { hideFullscreen(); }
+        });
+        splitPane.addView(splitWebView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                splitFocused = true;
+                if (splitWebView != null && splitWebView.canGoBack()) {
+                    splitWebView.goBack();
+                }
+            }
+        });
+        forward.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                splitFocused = true;
+                if (splitWebView != null && splitWebView.canGoForward()) {
+                    splitWebView.goForward();
+                }
+            }
+        });
+        reload.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (splitWebView != null) splitWebView.reload();
+            }
+        });
+        splitTitle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                String current = splitWebView == null ? "" : splitWebView.getUrl();
+                showSplitAddressDialog(current == null ? "" : current);
+            }
+        });
+        promote.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (splitWebView == null || splitWebView.getUrl() == null) return;
+                String u = splitWebView.getUrl();
+                Tab cur2 = currentTab();
+                closeSplit();
+                newTab(u, cur2 != null && cur2.isPrivate);
+                showTab(tabs.size() - 1);
+            }
+        });
+        close.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeSplit(); }
+        });
+
+        FrameLayout.LayoutParams lp =
+                (FrameLayout.LayoutParams) splitPane.getLayoutParams();
+        int stageHeight = stageView.getHeight();
+        lp.height = stageHeight > 0 ? Math.max(dp(260), stageHeight / 2) : dp(340);
+        splitPane.setLayoutParams(lp);
+        splitPane.setVisibility(View.VISIBLE);
+        splitFocused = true;
+        splitWebView.loadUrl(upgradeHttps(url));
+    }
+
+    private boolean splitHandleNavigation(Uri uri) {
+        if (uri == null) return false;
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
+        if (scheme.equals("http") && prefs.getBoolean("https_only", false)) {
+            if (splitWebView != null) {
+                splitWebView.loadUrl("https" + uri.toString().substring(4));
+            }
+            return true;
+        }
+        if (scheme.equals("http") || scheme.equals("https") || scheme.equals("about")
+                || scheme.equals("data") || scheme.equals("blob")
+                || scheme.equals("file")) {
+            return false;
+        }
+        try {
+            Intent intent = scheme.equals("intent")
+                    ? Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+                    : new Intent(Intent.ACTION_VIEW, uri);
+            startActivity(intent);
+        } catch (Exception e) {
+            Toast.makeText(this, "No app can open this link", Toast.LENGTH_SHORT).show();
+        }
+        return true;
+    }
+
+    private void closeSplit() {
+        splitFocused = false;
+        if (splitPane != null) {
+            splitPane.setVisibility(View.GONE);
+            splitPane.removeAllViews();
+        }
+        if (splitWebView != null) {
+            try {
+                splitWebView.stopLoading();
+                splitWebView.loadUrl("about:blank");
+                splitWebView.clearHistory();
+                splitWebView.destroy();
+            } catch (Exception ignored) { }
+            splitWebView = null;
+        }
+        splitTitle = null;
+        Tab cur = currentTab();
+        try {
+            CookieManager.getInstance().setAcceptCookie(cur == null || !cur.isPrivate);
+        } catch (Exception ignored) { }
+    }
+
+    // ---------- Password Vault ----------
+    // Logins are encrypted with an AES-256-GCM key held in the Android
+    // Keystore and stored only in this app's private storage. There is
+    // no account, no sync and no server. Honest limit: anyone who can
+    // unlock this phone and open FUR-B can open the vault, so keep a
+    // strong device lock. Uninstalling or clearing app data deletes it.
+
+    private JSONArray loadVault() { return loadSaved("vault_items"); }
+
+    private int vaultCount() { return loadVault().length(); }
+
+    private SecretKey vaultKey() throws Exception {
+        KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
+        keyStore.load(null);
+        if (keyStore.containsAlias("furb_vault_key")) {
+            return ((KeyStore.SecretKeyEntry) keyStore.getEntry(
+                    "furb_vault_key", null)).getSecretKey();
+        }
+        KeyGenerator generator = KeyGenerator.getInstance(
+                KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        generator.init(new KeyGenParameterSpec.Builder("furb_vault_key",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build());
+        return generator.generateKey();
+    }
+
+    private String[] vaultEncrypt(String plain) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, vaultKey());
+        byte[] iv = cipher.getIV();
+        byte[] encrypted = cipher.doFinal(plain.getBytes("UTF-8"));
+        return new String[]{
+                Base64.encodeToString(iv, Base64.NO_WRAP),
+                Base64.encodeToString(encrypted, Base64.NO_WRAP)};
+    }
+
+    private String vaultDecrypt(String ivBase64, String cipherBase64) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, vaultKey(), new GCMParameterSpec(128,
+                Base64.decode(ivBase64, Base64.NO_WRAP)));
+        return new String(cipher.doFinal(
+                Base64.decode(cipherBase64, Base64.NO_WRAP)), "UTF-8");
+    }
+
+    private String vaultPassword(JSONObject item) {
+        try {
+            return vaultDecrypt(item.optString("iv"), item.optString("cipher"));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void showVault() {
+        LinearLayout sheet = overlaySheet("Password Vault");
+        TextView note = text("Encrypted on this device only (Android Keystore). "
+                + "No sync, no server. Anyone who can unlock this phone can "
+                + "open the vault - keep a strong device lock.", 12, MUTED, false);
+        note.setPadding(dp(2), 0, dp(2), dp(12));
+        sheet.addView(note);
+        LinearLayout list = sheetList(sheet, 420);
+        addMenuRow(list, "+  Add Login", null, new Runnable() {
+            @Override public void run() {
+                Tab t = currentTab();
+                String site = t != null && !t.isHome ? hostOf(t.url) : "";
+                showVaultEdit(null, site, "", "");
+            }
+        });
+        addMenuRow(list, "Save Login From This Page",
+                "Reads the username and password typed on this page",
+                new Runnable() {
+            @Override public void run() { saveLoginFromPage(); }
+        });
+        JSONArray items = loadVault();
+        if (items.length() == 0) {
+            TextView empty = text("No logins saved yet.", 13, MUTED, false);
+            empty.setPadding(dp(4), dp(14), dp(4), dp(4));
+            list.addView(empty);
+        }
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null) continue;
+            final String id = item.optString("id");
+            addMenuRow(list, item.optString("site", "Login"),
+                    item.optString("username", ""), new Runnable() {
+                @Override public void run() { showVaultItem(id, false); }
+            });
+        }
+    }
+
+    private JSONObject vaultItemById(String id) {
+        JSONArray items = loadVault();
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item != null && id.equals(item.optString("id"))) return item;
+        }
+        return null;
+    }
+
+    private void showVaultItem(final String id, final boolean reveal) {
+        final JSONObject item = vaultItemById(id);
+        if (item == null) { showVault(); return; }
+        final String password = vaultPassword(item);
+        LinearLayout sheet = overlaySheet(item.optString("site", "Login"));
+        TextView detail = text("Username: " + item.optString("username", "")
+                + "\nPassword: " + (password == null ? "(could not decrypt)"
+                        : reveal ? password : "••••••••"),
+                13.5f, INK, false);
+        detail.setPadding(dp(2), 0, dp(2), dp(12));
+        sheet.addView(detail);
+        LinearLayout list = sheetList(sheet, 380);
+        addMenuRow(list, "Fill On This Page",
+                "Fills the login form on the current tab", new Runnable() {
+            @Override public void run() { fillLogin(item); }
+        });
+        addMenuRow(list, reveal ? "Hide Password" : "Show Password", null,
+                new Runnable() {
+            @Override public void run() { showVaultItem(id, !reveal); }
+        });
+        addMenuRow(list, "Copy Username", null, new Runnable() {
+            @Override public void run() {
+                copyToClipboard("username", item.optString("username", ""), false);
+            }
+        });
+        addMenuRow(list, "Copy Password", "Clipboard is cleared after 60 seconds",
+                new Runnable() {
+            @Override public void run() {
+                if (password != null) copyToClipboard("password", password, true);
+            }
+        });
+        addMenuRow(list, "Edit", null, new Runnable() {
+            @Override public void run() {
+                showVaultEdit(id, item.optString("site", ""),
+                        item.optString("username", ""),
+                        password == null ? "" : password);
+            }
+        });
+        addMenuRow(list, "Delete", null, new Runnable() {
+            @Override public void run() {
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("Delete login?")
+                        .setMessage(item.optString("site", ""))
+                        .setPositiveButton("Delete",
+                                new android.content.DialogInterface.OnClickListener() {
+                            @Override public void onClick(
+                                    android.content.DialogInterface d, int w) {
+                                JSONArray items = loadVault();
+                                JSONArray kept = new JSONArray();
+                                for (int i = 0; i < items.length(); i++) {
+                                    JSONObject other = items.optJSONObject(i);
+                                    if (other != null
+                                            && !id.equals(other.optString("id"))) {
+                                        kept.put(other);
+                                    }
+                                }
+                                saveSaved("vault_items", kept);
+                                Toast.makeText(MainActivity.this,
+                                        "Login deleted", Toast.LENGTH_SHORT).show();
+                                showVault();
+                            }
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .show();
+            }
+        });
+        addMenuRow(list, "Back to Vault", null, new Runnable() {
+            @Override public void run() { showVault(); }
+        });
+    }
+
+    private String generatePassword() {
+        String chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz"
+                + "23456789!@#$%&*?";
+        SecureRandom random = new SecureRandom();
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < 16; i++) {
+            out.append(chars.charAt(random.nextInt(chars.length())));
+        }
+        return out.toString();
+    }
+
+    private void showVaultEdit(final String editId, String site,
+                               String username, String password) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(8), dp(20), dp(4));
+        final EditText siteInput = dialogField(form, "Site (e.g. facebook.com)", false);
+        siteInput.setText(site);
+        final EditText userInput = dialogField(form, "Username or email", false);
+        userInput.setText(username);
+        final EditText passInput = dialogField(form, "Password", false);
+        passInput.setText(password);
+        passInput.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        TextView generate = sheetRow("Generate Strong", null);
+        generate.setGravity(Gravity.CENTER);
+        generate.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                passInput.setText(generatePassword());
+                passInput.setInputType(InputType.TYPE_CLASS_TEXT
+                        | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+            }
+        });
+        TextView showHide = sheetRow("Show / Hide", null);
+        showHide.setGravity(Gravity.CENTER);
+        showHide.setOnClickListener(new View.OnClickListener() {
+            private boolean shown = false;
+            @Override public void onClick(View v) {
+                shown = !shown;
+                passInput.setInputType(InputType.TYPE_CLASS_TEXT
+                        | (shown ? InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                                : InputType.TYPE_TEXT_VARIATION_PASSWORD));
+                passInput.setSelection(passInput.getText().length());
+            }
+        });
+        LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        half.setMargins(0, 0, dp(4), 0);
+        generate.setLayoutParams(half);
+        LinearLayout.LayoutParams half2 = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        half2.setMargins(dp(4), 0, 0, 0);
+        showHide.setLayoutParams(half2);
+        actions.addView(generate);
+        actions.addView(showHide);
+        form.addView(actions);
+
+        new AlertDialog.Builder(this)
+                .setTitle(editId == null ? "Add Login" : "Edit Login")
+                .setView(form)
+                .setPositiveButton("Save", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int w) {
+                        String siteValue = siteInput.getText().toString().trim();
+                        String userValue = userInput.getText().toString().trim();
+                        String passValue = passInput.getText().toString();
+                        if (siteValue.length() == 0 || passValue.length() == 0) {
+                            Toast.makeText(MainActivity.this,
+                                    "Site and password are needed",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        try {
+                            String[] encrypted = vaultEncrypt(passValue);
+                            JSONArray items = loadVault();
+                            JSONObject item = null;
+                            if (editId != null) {
+                                for (int i = 0; i < items.length(); i++) {
+                                    JSONObject other = items.optJSONObject(i);
+                                    if (other != null
+                                            && editId.equals(other.optString("id"))) {
+                                        item = other;
+                                    }
+                                }
+                            }
+                            if (item == null) {
+                                item = new JSONObject();
+                                item.put("id", "v" + System.currentTimeMillis());
+                                items.put(item);
+                            }
+                            item.put("site", siteValue);
+                            item.put("username", userValue);
+                            item.put("iv", encrypted[0]);
+                            item.put("cipher", encrypted[1]);
+                            item.put("updated", System.currentTimeMillis());
+                            saveSaved("vault_items", items);
+                            Toast.makeText(MainActivity.this,
+                                    "Login saved in vault", Toast.LENGTH_SHORT).show();
+                            showVault();
+                        } catch (Exception e) {
+                            Toast.makeText(MainActivity.this,
+                                    "Could not encrypt login on this device",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void saveLoginFromPage() {
+        final Tab tab = currentTab();
+        if (tab == null || tab.isHome) {
+            Toast.makeText(this, "Open the login page first, type your login, "
+                    + "then save it here", Toast.LENGTH_LONG).show();
+            return;
+        }
+        String js = "(function(){var p=document.querySelector('input[type=\"password\"]');"
+                + "if(!p)return JSON.stringify({u:'',p:''});"
+                + "var u=null;var inputs=document.querySelectorAll('input');"
+                + "for(var i=0;i<inputs.length;i++){if(inputs[i]===p)break;"
+                + "var t=(inputs[i].type||'text').toLowerCase();"
+                + "if(t==='text'||t==='email'||t==='tel'||t==='number')u=inputs[i];}"
+                + "return JSON.stringify({u:u?u.value:'',p:p.value||''});})()";
+        tab.webView.evaluateJavascript(js, new ValueCallback<String>() {
+            @Override public void onReceiveValue(String value) {
+                try {
+                    JSONObject found = new JSONObject(unquoteJs(value));
+                    String user = found.optString("u", "");
+                    String pass = found.optString("p", "");
+                    if (pass.length() == 0) {
+                        Toast.makeText(MainActivity.this,
+                                "No typed password found on this page",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    showVaultEdit(null, hostOf(tab.url), user, pass);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this,
+                            "Could not read the login form on this page",
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+    }
+
+    private void fillLogin(final JSONObject item) {
+        final Tab tab = currentTab();
+        if (tab == null || tab.isHome) {
+            Toast.makeText(this, "Open the login page first", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final String password = vaultPassword(item);
+        if (password == null) {
+            Toast.makeText(this, "Could not decrypt this login",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        String site = item.optString("site", "");
+        String savedHost = hostOf(site.contains("://") ? site : "https://" + site);
+        String pageHost = hostOf(tab.url);
+        boolean matches = savedHost.length() > 0 && pageHost.length() > 0
+                && (pageHost.equals(savedHost) || pageHost.endsWith("." + savedHost)
+                        || savedHost.endsWith("." + pageHost));
+        if (!matches) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Different site")
+                    .setMessage("This login was saved for " + site
+                            + " but the current page is " + pageHost
+                            + ". Fill it anyway?")
+                    .setPositiveButton("Fill Anyway",
+                            new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(
+                                android.content.DialogInterface d, int w) {
+                            fillLoginNow(tab, item, password);
+                        }
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .show();
+            return;
+        }
+        fillLoginNow(tab, item, password);
+    }
+
+    private void fillLoginNow(Tab tab, JSONObject item, String password) {
+        hideOverlay();
+        String js = "(function(){var p=document.querySelector('input[type=\"password\"]');"
+                + "if(!p)return 'no-password';"
+                + "var u=null;var inputs=document.querySelectorAll('input');"
+                + "for(var i=0;i<inputs.length;i++){if(inputs[i]===p)break;"
+                + "var t=(inputs[i].type||'text').toLowerCase();"
+                + "if(t==='text'||t==='email'||t==='tel'||t==='number')u=inputs[i];}"
+                + "function set(el,v){if(!el)return;el.focus();el.value=v;"
+                + "el.dispatchEvent(new Event('input',{bubbles:true}));"
+                + "el.dispatchEvent(new Event('change',{bubbles:true}));}"
+                + "set(u," + JSONObject.quote(item.optString("username", "")) + ");"
+                + "set(p," + JSONObject.quote(password) + ");"
+                + "return 'filled';})()";
+        tab.webView.evaluateJavascript(js, new ValueCallback<String>() {
+            @Override public void onReceiveValue(String value) {
+                String result = unquoteJs(value);
+                Toast.makeText(MainActivity.this,
+                        "filled".equals(result) ? "Login filled"
+                                : "No password field found on this page",
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    // ---------- Live Cricket ----------
+    // Real scores/matches from the free ESPNcricinfo live-scores RSS
+    // feed. No scores are invented: if the feed cannot be reached, the
+    // card says so. Bangladesh matches are pinned first.
+
+    private JSONArray cricketCache() { return loadSaved("cricket_cache"); }
+
+    private String cricketHeadline() {
+        JSONArray items = cricketCache();
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item != null && item.optString("title").contains("Bangladesh")) {
+                return item.optString("title");
+            }
+        }
+        if (items.length() > 0) {
+            JSONObject first = items.optJSONObject(0);
+            if (first != null) return first.optString("title");
+        }
+        return "";
+    }
+
+    private String cricketMenuDetail() {
+        JSONArray items = cricketCache();
+        if (items.length() == 0) return "Today's matches and live scores";
+        return items.length() + " matches listed - " + cricketHeadline();
+    }
+
+    private String cricketHomeDetail() {
+        JSONArray items = cricketCache();
+        if (items.length() == 0) return "Tap to see today's matches and scores.";
+        return items.length() + " matches listed · " + cricketHeadline()
+                + "\nTap for scores.";
+    }
+
+    private JSONArray parseCricketFeed(String xml) {
+        JSONArray bangladesh = new JSONArray();
+        JSONArray others = new JSONArray();
+        try {
+            Pattern itemPattern = Pattern.compile(
+                    "<item>(.*?)</item>", Pattern.DOTALL);
+            Pattern titlePattern = Pattern.compile(
+                    "<title>(.*?)</title>", Pattern.DOTALL);
+            Pattern linkPattern = Pattern.compile(
+                    "<link>(.*?)</link>", Pattern.DOTALL);
+            Pattern descPattern = Pattern.compile(
+                    "<description>(.*?)</description>", Pattern.DOTALL);
+            Matcher items = itemPattern.matcher(xml);
+            while (items.find()) {
+                String block = items.group(1);
+                Matcher tm = titlePattern.matcher(block);
+                if (!tm.find()) continue;
+                String title = cleanXmlText(tm.group(1));
+                if (title.length() == 0) continue;
+                String link = "";
+                Matcher lm = linkPattern.matcher(block);
+                if (lm.find()) link = cleanXmlText(lm.group(1));
+                String desc = "";
+                Matcher dm = descPattern.matcher(block);
+                if (dm.find()) desc = cleanXmlText(dm.group(1));
+                JSONObject item = new JSONObject();
+                item.put("title", title);
+                item.put("link", link);
+                item.put("desc", desc);
+                if (title.contains("Bangladesh")) bangladesh.put(item);
+                else others.put(item);
+            }
+        } catch (Exception ignored) { }
+        JSONArray all = new JSONArray();
+        for (int i = 0; i < bangladesh.length(); i++) {
+            all.put(bangladesh.optJSONObject(i));
+        }
+        for (int i = 0; i < others.length(); i++) {
+            all.put(others.optJSONObject(i));
+        }
+        return all;
+    }
+
+    private String cleanXmlText(String raw) {
+        if (raw == null) return "";
+        return raw.replace("<![CDATA[", "").replace("]]>", "")
+                .replace("&amp;", "&").replace("&lt;", "<")
+                .replace("&gt;", ">").replace("&quot;", "\"")
+                .replace("&#39;", "'").trim();
+    }
+
+    private void refreshCricketCache(boolean force) {
+        long age = System.currentTimeMillis()
+                - prefs.getLong("cricket_cache_time", 0);
+        if (!force && age < 10 * 60 * 1000 && cricketCache().length() > 0) return;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String xml = fetchText(
+                        "https://www.espncricinfo.com/rss/livescores.xml", 300000);
+                if (xml == null) return;
+                final JSONArray items = parseCricketFeed(xml);
+                if (items.length() == 0) return;
+                prefs.edit().putString("cricket_cache", items.toString())
+                        .putLong("cricket_cache_time", System.currentTimeMillis())
+                        .apply();
+                uiHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (!cricketHomeRefreshed) {
+                            cricketHomeRefreshed = true;
+                            refreshHomeViews();
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void showCricket() {
+        LinearLayout sheet = overlaySheet("Live Cricket");
+        TextView note = text("Matches and scores from the ESPNcricinfo "
+                + "live-scores feed. Tap a match to open it. "
+                + "Bangladesh matches are shown first.", 12, MUTED, false);
+        note.setPadding(dp(2), 0, dp(2), dp(12));
+        sheet.addView(note);
+        final LinearLayout list = sheetList(sheet, 430);
+        addMenuRow(list, "⟳  Refresh Scores", null, new Runnable() {
+            @Override public void run() { showCricket(); }
+        });
+        final TextView status = text("Loading live matches…", 13, MUTED, false);
+        status.setPadding(dp(4), dp(10), dp(4), dp(4));
+        list.addView(status);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String xml = fetchText(
+                        "https://www.espncricinfo.com/rss/livescores.xml", 300000);
+                final JSONArray items = xml == null
+                        ? new JSONArray() : parseCricketFeed(xml);
+                final boolean failed = xml == null;
+                if (items.length() > 0) {
+                    prefs.edit().putString("cricket_cache", items.toString())
+                            .putLong("cricket_cache_time",
+                                    System.currentTimeMillis())
+                            .apply();
+                }
+                uiHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (!list.isAttachedToWindow()) return;
+                        JSONArray show = items.length() > 0 ? items : cricketCache();
+                        if (show.length() == 0) {
+                            status.setText(failed
+                                    ? "Could not reach the live scores feed. "
+                                            + "Check your connection and refresh."
+                                    : "No matches are listed right now.");
+                            return;
+                        }
+                        status.setText(failed
+                                ? "Showing last saved matches - feed unreachable."
+                                : show.length() + " matches listed.");
+                        for (int i = 0; i < show.length(); i++) {
+                            JSONObject item = show.optJSONObject(i);
+                            if (item == null) continue;
+                            final String link = item.optString("link", "");
+                            String title = item.optString("title", "Match");
+                            String desc = item.optString("desc", "");
+                            if (title.contains("Bangladesh")) {
+                                title = "\uD83C\uDDE7\uD83C\uDDE9  " + title;
+                            }
+                            addMenuRow(list, title,
+                                    desc.length() > 0 && !desc.equals(
+                                            item.optString("title"))
+                                            ? desc : "Tap to open match page",
+                                    new Runnable() {
+                                @Override public void run() {
+                                    if (link.startsWith("http")) {
+                                        newTab(link, false);
+                                        showTab(tabs.size() - 1);
+                                    } else {
+                                        Toast.makeText(MainActivity.this,
+                                                "No match link in the feed",
+                                                Toast.LENGTH_SHORT).show();
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    // ---------- Price Watch ----------
+    // Watch a product page and get told when its price drops to your
+    // target. Honest limit: there is no server, so FUR-B checks when
+    // the app opens and when you tap Check Now - it cannot alert you
+    // while the app stays closed. Prices are read from the page's own
+    // price data where available; some pages may confuse the reader.
+
+    private JSONArray loadPriceWatch() { return loadSaved("price_watch"); }
+
+    private int priceWatchCount() { return loadPriceWatch().length(); }
+
+    private String formatPrice(double value) {
+        if (value == Math.floor(value)) {
+            return String.format(Locale.US, "%,.0f", value);
+        }
+        return String.format(Locale.US, "%,.2f", value);
+    }
+
+    private void showPriceWatch() {
+        LinearLayout sheet = overlaySheet("Price Watch");
+        TextView note = text("FUR-B checks watched pages when the app opens "
+                + "and when you tap Check Now. There is no server, so it "
+                + "cannot alert you while the app stays closed.",
+                12, MUTED, false);
+        note.setPadding(dp(2), 0, dp(2), dp(12));
+        sheet.addView(note);
+        LinearLayout list = sheetList(sheet, 430);
+        addMenuRow(list, "+  Watch This Page",
+                "Read the price on the current page", new Runnable() {
+            @Override public void run() { watchCurrentPage(); }
+        });
+        addMenuRow(list, "⟳  Check Prices Now", null, new Runnable() {
+            @Override public void run() { checkPriceWatches(true); }
+        });
+        JSONArray items = loadPriceWatch();
+        if (items.length() == 0) {
+            TextView empty = text("Nothing watched yet. Open a product page, "
+                    + "then tap Watch This Page.", 13, MUTED, false);
+            empty.setPadding(dp(4), dp(14), dp(4), dp(4));
+            list.addView(empty);
+        }
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null) continue;
+            final String id = item.optString("id");
+            final String url = item.optString("url", "");
+            String currency = item.optString("currency", "");
+            double last = item.optDouble("lastPrice", 0);
+            double target = item.optDouble("target", 0);
+            String status = item.optString("status", "");
+            String detail = "Now " + currency + formatPrice(last)
+                    + " · Target " + currency + formatPrice(target)
+                    + (status.length() > 0 ? "\n" + status : "")
+                    + "\nTap to open · Long-press to remove";
+            TextView row = sheetRow(item.optString("title", url), detail);
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    hideOverlay();
+                    newTab(url, false);
+                    showTab(tabs.size() - 1);
+                }
+            });
+            row.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override public boolean onLongClick(View v) {
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("Stop watching?")
+                            .setPositiveButton("Remove",
+                                    new android.content.DialogInterface.OnClickListener() {
+                                @Override public void onClick(
+                                        android.content.DialogInterface d, int w) {
+                                    JSONArray all = loadPriceWatch();
+                                    JSONArray kept = new JSONArray();
+                                    for (int j = 0; j < all.length(); j++) {
+                                        JSONObject other = all.optJSONObject(j);
+                                        if (other != null
+                                                && !id.equals(other.optString("id"))) {
+                                            kept.put(other);
+                                        }
+                                    }
+                                    saveSaved("price_watch", kept);
+                                    showPriceWatch();
+                                }
+                            })
+                            .setNegativeButton("Cancel", null)
+                            .show();
+                    return true;
+                }
+            });
+            list.addView(row);
+        }
+    }
+
+    private void watchCurrentPage() {
+        final Tab tab = currentTab();
+        if (tab == null || tab.isHome || tab.url == null
+                || !tab.url.startsWith("http")) {
+            Toast.makeText(this, "Open a product page first",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (tab.isPrivate) {
+            Toast.makeText(this, "Price Watch does not save private pages",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        String js = "(function(){"
+                + "function meta(s){var e=document.querySelector(s);"
+                + "return e?(e.getAttribute('content')||''):'';}"
+                + "var p=meta('meta[property=\"product:price:amount\"]')"
+                + "||meta('meta[itemprop=\"price\"]')"
+                + "||meta('meta[property=\"og:price:amount\"]');"
+                + "var c=meta('meta[property=\"product:price:currency\"]')"
+                + "||meta('meta[itemprop=\"priceCurrency\"]')||'';"
+                + "if(!p){var sc=document.querySelectorAll("
+                + "'script[type=\"application/ld+json\"]');"
+                + "for(var i=0;i<sc.length;i++){"
+                + "var m=sc[i].textContent.match(/\"price\"\\s*:\\s*\"?([0-9][0-9,]*\\.?[0-9]*)\"?/);"
+                + "if(m){p=m[1];"
+                + "var cm=sc[i].textContent.match(/\"priceCurrency\"\\s*:\\s*\"([^\"]+)\"/);"
+                + "if(cm)c=cm[1];break;}}}"
+                + "if(!p){var els=document.querySelectorAll("
+                + "'[itemprop=\"price\"],.price,[class*=\"price\"],[id*=\"price\"]');"
+                + "for(var j=0;j<els.length;j++){"
+                + "var t=(els[j].getAttribute('content')||els[j].textContent||'').trim();"
+                + "var mm=t.match(/(\\u09F3|Tk\\.?|BDT|\\$|\\u20AC|\\u00A3|\\u20B9|Rs\\.?)\\s*([0-9][0-9,]*\\.?[0-9]*)"
+                + "|([0-9][0-9,]*\\.?[0-9]*)\\s*(\\u09F3|Tk\\.?|BDT|\\$|\\u20AC|\\u00A3|\\u20B9)/);"
+                + "if(mm){c=mm[1]||mm[4]||c;p=mm[2]||mm[3];break;}}}"
+                + "return JSON.stringify({price:p||'',currency:c||'',"
+                + "title:document.title||''});})()";
+        tab.webView.evaluateJavascript(js, new ValueCallback<String>() {
+            @Override public void onReceiveValue(String value) {
+                String price = "";
+                String currency = "";
+                String title = tab.title;
+                try {
+                    JSONObject found = new JSONObject(unquoteJs(value));
+                    price = found.optString("price", "");
+                    currency = found.optString("currency", "");
+                    if (found.optString("title", "").length() > 0) {
+                        title = found.optString("title");
+                    }
+                } catch (Exception ignored) { }
+                showWatchDialog(title, tab.url, currency, price);
+            }
+        });
+    }
+
+    private void showWatchDialog(final String title, final String url,
+                                 String currency, String currentPrice) {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(20), dp(8), dp(20), dp(4));
+        final EditText nameInput = dialogField(form, "Product name", false);
+        nameInput.setText(title);
+        final EditText currencyInput = dialogField(form,
+                "Currency (e.g. ৳, $, BDT)", false);
+        currencyInput.setText(currency);
+        final EditText currentInput = dialogField(form, "Current price", false);
+        currentInput.setText(currentPrice.replace(",", ""));
+        currentInput.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        final EditText targetInput = dialogField(form,
+                "Alert me at or below", false);
+        targetInput.setInputType(InputType.TYPE_CLASS_NUMBER
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        double current = parsePrice(currentPrice);
+        if (current > 0) {
+            targetInput.setText(formatPrice(current * 0.9).replace(",", ""));
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Watch This Price")
+                .setMessage(current > 0
+                        ? "Price found on this page. Set your target."
+                        : "No price was found on this page automatically. "
+                                + "Type the current price yourself.")
+                .setView(form)
+                .setPositiveButton("Watch",
+                        new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(
+                            android.content.DialogInterface d, int w) {
+                        double now = parsePrice(currentInput.getText().toString());
+                        double target = parsePrice(targetInput.getText().toString());
+                        if (now <= 0 || target <= 0) {
+                            Toast.makeText(MainActivity.this,
+                                    "Enter the current price and a target",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        try {
+                            JSONArray items = loadPriceWatch();
+                            JSONObject item = new JSONObject();
+                            item.put("id", "p" + System.currentTimeMillis());
+                            item.put("title", nameInput.getText().toString().trim());
+                            item.put("url", url);
+                            item.put("currency",
+                                    currencyInput.getText().toString().trim());
+                            item.put("lastPrice", now);
+                            item.put("target", target);
+                            item.put("lastCheck", System.currentTimeMillis());
+                            item.put("status", now <= target
+                                    ? "Already at or below your target"
+                                    : "Watching");
+                            item.put("notifiedPrice", 0);
+                            items.put(item);
+                            saveSaved("price_watch", items);
+                            requestNotificationPermission();
+                            Toast.makeText(MainActivity.this,
+                                    "Watching this price", Toast.LENGTH_SHORT).show();
+                            showPriceWatch();
+                        } catch (Exception ignored) { }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private double parsePrice(String raw) {
+        if (raw == null) return 0;
+        try {
+            return Double.parseDouble(raw.replace(",", "").trim());
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private JSONObject extractPriceFromHtml(String html) {
+        if (html == null) return null;
+        String[] metaPatterns = {
+                "(?i)product:price:amount\"[^>]*content=\"([0-9][0-9,.]*)\"",
+                "(?i)content=\"([0-9][0-9,.]*)\"[^>]*product:price:amount\"",
+                "(?i)itemprop=\"price\"[^>]*content=\"([0-9][0-9,.]*)\"",
+                "\"price\"\\s*:\\s*\"?([0-9][0-9,]*\\.?[0-9]*)\"?"
+        };
+        for (String pattern : metaPatterns) {
+            Matcher m = Pattern.compile(pattern).matcher(html);
+            if (m.find()) {
+                double price = parsePrice(m.group(1));
+                if (price > 0) {
+                    JSONObject out = new JSONObject();
+                    try {
+                        out.put("price", price);
+                        Matcher cm = Pattern.compile(
+                                "\"priceCurrency\"\\s*:\\s*\"([^\"]+)\"").matcher(html);
+                        out.put("currency", cm.find() ? cm.group(1) : "");
+                    } catch (Exception ignored) { }
+                    return out;
+                }
+            }
+        }
+        String textOnly = html.replaceAll("(?is)<script.*?</script>", " ")
+                .replaceAll("(?is)<style.*?</style>", " ")
+                .replaceAll("<[^>]+>", " ");
+        Matcher m = Pattern.compile(
+                "(\\u09F3|Tk\\.?|BDT|\\$|\\u20AC|\\u00A3|\\u20B9|Rs\\.?)\\s*"
+                        + "([0-9][0-9,]*\\.?[0-9]*)"
+                        + "|([0-9][0-9,]*\\.?[0-9]*)\\s*"
+                        + "(\\u09F3|Tk\\.?|BDT|\\$|\\u20AC|\\u00A3|\\u20B9)")
+                .matcher(textOnly);
+        while (m.find()) {
+            double price = parsePrice(m.group(2) != null ? m.group(2) : m.group(3));
+            if (price > 0) {
+                JSONObject out = new JSONObject();
+                try {
+                    out.put("price", price);
+                    out.put("currency",
+                            m.group(1) != null ? m.group(1) : m.group(4));
+                } catch (Exception ignored) { }
+                return out;
+            }
+        }
+        return null;
+    }
+
+    private void checkPriceWatches(final boolean manual) {
+        final JSONArray items = loadPriceWatch();
+        if (items.length() == 0) {
+            if (manual) {
+                Toast.makeText(this, "Nothing watched yet",
+                        Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        if (!manual) {
+            long newest = 0;
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item != null) {
+                    newest = Math.max(newest, item.optLong("lastCheck", 0));
+                }
+            }
+            if (System.currentTimeMillis() - newest < 30 * 60 * 1000) return;
+        }
+        if (manual) {
+            Toast.makeText(this, "Checking prices…", Toast.LENGTH_SHORT).show();
+        }
+        new Thread(new Runnable() {
+            @Override public void run() {
+                int drops = 0;
+                int checked = 0;
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject item = items.optJSONObject(i);
+                    if (item == null) continue;
+                    String html = fetchText(item.optString("url", ""), 1500000);
+                    JSONObject found = extractPriceFromHtml(html);
+                    try {
+                        item.put("lastCheck", System.currentTimeMillis());
+                        if (found == null) {
+                            item.put("status",
+                                    "Could not read a price last check");
+                        } else {
+                            checked++;
+                            double price = found.optDouble("price", 0);
+                            double target = item.optDouble("target", 0);
+                            item.put("lastPrice", price);
+                            if (item.optString("currency", "").length() == 0
+                                    && found.optString("currency", "").length() > 0) {
+                                item.put("currency", found.optString("currency"));
+                            }
+                            if (price <= target) {
+                                item.put("status",
+                                        "At or below your target!");
+                                double notified = item.optDouble("notifiedPrice", 0);
+                                if (notified == 0 || price < notified) {
+                                    item.put("notifiedPrice", price);
+                                    drops++;
+                                    final JSONObject dropItem = item;
+                                    final double dropPrice = price;
+                                    uiHandler.post(new Runnable() {
+                                        @Override public void run() {
+                                            notifyPriceDrop(dropItem, dropPrice);
+                                        }
+                                    });
+                                }
+                            } else {
+                                item.put("status", "Watching");
+                                item.put("notifiedPrice", 0);
+                            }
+                        }
+                    } catch (Exception ignored) { }
+                }
+                saveSaved("price_watch", items);
+                final int finalDrops = drops;
+                final int finalChecked = checked;
+                uiHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (manual) {
+                            Toast.makeText(MainActivity.this,
+                                    finalDrops > 0
+                                            ? finalDrops + " price drop(s) found!"
+                                            : "Checked " + finalChecked
+                                                    + " page(s) - no drop yet",
+                                    Toast.LENGTH_LONG).show();
+                            if (overlay.getVisibility() == View.VISIBLE) {
+                                showPriceWatch();
+                            }
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                        != PackageManager.PERMISSION_GRANTED) {
+            try {
+                requestPermissions(
+                        new String[]{"android.permission.POST_NOTIFICATIONS"},
+                        NOTIFICATION_REQUEST);
+            } catch (Exception ignored) { }
+        }
+    }
+
+    private void notifyPriceDrop(JSONObject item, double price) {
+        String currency = item.optString("currency", "");
+        String message = item.optString("title", "Watched item")
+                + " is now " + currency + formatPrice(price)
+                + " (target " + currency
+                + formatPrice(item.optDouble("target", 0)) + ")";
+        Toast.makeText(this, "Price drop: " + message, Toast.LENGTH_LONG).show();
+        try {
+            NotificationManager manager =
+                    (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (manager == null) return;
+            if (Build.VERSION.SDK_INT >= 26) {
+                manager.createNotificationChannel(new NotificationChannel(
+                        "price_watch", "Price Watch",
+                        NotificationManager.IMPORTANCE_DEFAULT));
+            }
+            Intent intent = new Intent(Intent.ACTION_VIEW,
+                    Uri.parse(item.optString("url", "")));
+            intent.setClass(this, MainActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent pending = PendingIntent.getActivity(this,
+                    (int) (System.currentTimeMillis() % 100000), intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                            | PendingIntent.FLAG_IMMUTABLE);
+            android.app.Notification.Builder builder =
+                    Build.VERSION.SDK_INT >= 26
+                            ? new android.app.Notification.Builder(this, "price_watch")
+                            : new android.app.Notification.Builder(this);
+            builder.setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setContentTitle("FUR-B Price Drop")
+                    .setContentText(message)
+                    .setStyle(new android.app.Notification.BigTextStyle()
+                            .bigText(message))
+                    .setContentIntent(pending)
+                    .setAutoCancel(true);
+            manager.notify((int) (System.currentTimeMillis() % 100000),
+                    builder.build());
+        } catch (Exception ignored) { }
+    }
+
+    // ---------- Shared helpers ----------
+
+    private String hostOf(String url) {
+        if (url == null) return "";
+        try {
+            String host = Uri.parse(url).getHost();
+            return host == null ? "" : host.toLowerCase();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void copyToClipboard(String label, final String value,
+                                 boolean clearLater) {
+        try {
+            ClipboardManager clipboard =
+                    (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (clipboard == null) return;
+            clipboard.setPrimaryClip(ClipData.newPlainText(label, value));
+            Toast.makeText(this, "Copied " + label, Toast.LENGTH_SHORT).show();
+            if (clearLater) {
+                uiHandler.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            ClipboardManager cm = (ClipboardManager)
+                                    getSystemService(CLIPBOARD_SERVICE);
+                            if (cm != null && cm.hasPrimaryClip()
+                                    && cm.getPrimaryClip().getItemCount() > 0
+                                    && value.equals(String.valueOf(cm
+                                            .getPrimaryClip().getItemAt(0)
+                                            .getText()))) {
+                                cm.setPrimaryClip(
+                                        ClipData.newPlainText("", ""));
+                            }
+                        } catch (Exception ignored) { }
+                    }
+                }, 60000);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private String unquoteJs(String value) {
+        if (value == null || "null".equals(value)) return "";
+        try {
+            return new JSONArray("[" + value + "]").optString(0, "");
+        } catch (Exception e) {
+            return value;
+        }
+    }
+
+    // Background-thread only. Returns null on any failure.
+    private String fetchText(String url, int maxChars) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(8000);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 (Linux; Android) FUR-B/2.0");
+            conn.setRequestProperty("Accept", "text/html,application/xml,*/*");
+            if (conn.getResponseCode() >= 400) return null;
+            BufferedReader reader = new BufferedReader(new InputStreamReader(
+                    conn.getInputStream(), "UTF-8"));
+            StringBuilder body = new StringBuilder();
+            char[] buffer = new char[8192];
+            int read;
+            while ((read = reader.read(buffer)) > 0) {
+                body.append(buffer, 0, read);
+                if (body.length() > maxChars) break;
+            }
+            reader.close();
+            return body.toString();
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
 }
