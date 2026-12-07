@@ -1638,12 +1638,12 @@ public class MainActivity extends Activity {
                 new Runnable() {
             @Override public void run() { showSettings(); }
         });
-        addMenuRow(list, "About FUR-B", "Version 2.2.0 - Fast. Private. Beautiful.",
+        addMenuRow(list, "About FUR-B", "Version 2.3.0 - Fast. Private. Beautiful.",
                 new Runnable() {
             @Override public void run() {
                 new AlertDialog.Builder(MainActivity.this)
                         .setTitle("FUR-B")
-                        .setMessage("Version 2.2.0 - Fast. Private. Beautiful.\n\n"
+                        .setMessage("Version 2.3.0 - Fast. Private. Beautiful.\n\n"
                                 + "Tabs with groups, private tabs and split screen; "
                                 + "floating search suggestions; Brave by default plus "
                                 + "14 more search engines incl. SearXNG; custom JS/CSS "
@@ -2141,7 +2141,7 @@ public class MainActivity extends Activity {
         });
 
         sectionLabel(list, "ABOUT");
-        TextView about = sheetRow("FUR-B 2.2.0",
+        TextView about = sheetRow("FUR-B 2.3.0",
                 "Fast. Private. Beautiful. All settings and data stay on this device.");
         list.addView(about);
     }
@@ -3204,6 +3204,75 @@ public class MainActivity extends Activity {
     // are added by the user with their own code and can be enabled,
     // disabled or deleted at any time.
 
+
+    // Installed extension code is stored in app files, not in
+    // SharedPreferences, so large real-world extensions (several MB of
+    // minified JS) install and run without lagging the browser.
+    private final java.util.Map<String, JSONObject> extensionCache =
+            new java.util.HashMap<String, JSONObject>();
+
+    private java.io.File extensionStoreFile(String id) {
+        java.io.File dir = new java.io.File(getFilesDir(), "extensions");
+        if (!dir.exists()) dir.mkdirs();
+        return new java.io.File(dir, id.replaceAll("[^A-Za-z0-9._-]", "_") + ".json");
+    }
+
+    private JSONObject storeExtensionFull(JSONObject item) throws Exception {
+        String id = item.optString("id", "custom-" + System.currentTimeMillis());
+        java.io.File file = extensionStoreFile(id);
+        java.io.FileOutputStream out = new java.io.FileOutputStream(file);
+        out.write(item.toString().getBytes("UTF-8"));
+        out.close();
+        extensionCache.put(id, item);
+        JSONObject meta = new JSONObject(item.toString());
+        meta.remove("js");
+        meta.remove("css");
+        meta.remove("scripts");
+        meta.remove("popup");
+        meta.remove("options");
+        meta.remove("resources");
+        meta.remove("manifest");
+        meta.remove("permissions");
+        meta.put("stored", true);
+        meta.put("hasPopup", item.optString("popup", "").length() > 0);
+        meta.put("hasOptions", item.optString("options", "").length() > 0);
+        return meta;
+    }
+
+    private JSONObject getFullExtension(JSONObject item) {
+        if (item == null) return null;
+        if (!item.optBoolean("stored", false)) return item;
+        String id = item.optString("id", "");
+        JSONObject cached = extensionCache.get(id);
+        if (cached != null) return cached;
+        try {
+            java.io.File file = extensionStoreFile(id);
+            java.io.FileInputStream in = new java.io.FileInputStream(file);
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buffer = new byte[32768];
+            int read;
+            while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+            in.close();
+            JSONObject full = new JSONObject(new String(out.toByteArray(), "UTF-8"));
+            // Enabled state lives in the metadata, not the stored copy.
+            full.put("enabled", item.optBoolean("enabled", false));
+            extensionCache.put(id, full);
+            return full;
+        } catch (Exception e) {
+            return item;
+        }
+    }
+
+    private void deleteStoredExtension(JSONObject item) {
+        if (item == null) return;
+        String id = item.optString("id", "");
+        extensionCache.remove(id);
+        try {
+            java.io.File file = extensionStoreFile(id);
+            if (file.exists()) file.delete();
+        } catch (Exception ignored) { }
+    }
+
     private JSONArray loadExtensions() {
         JSONArray stored = loadSaved("extensions");
         if (stored.length() > 0) return stored;
@@ -3275,8 +3344,9 @@ public class MainActivity extends Activity {
         String url = tab.webView.getUrl();
         JSONArray items = loadExtensions();
         for (int i = 0; i < items.length(); i++) {
-            JSONObject item = items.optJSONObject(i);
-            if (item == null || !item.optBoolean("enabled", false)) continue;
+            JSONObject meta = items.optJSONObject(i);
+            if (meta == null || !meta.optBoolean("enabled", false)) continue;
+            JSONObject item = getFullExtension(meta);
             JSONArray scripts = item.optJSONArray("scripts");
             if (scripts == null || scripts.length() == 0) {
                 scripts = new JSONArray();
@@ -3438,7 +3508,8 @@ public class MainActivity extends Activity {
             String detail = item.optString("description", "")
                     + (item.optString("version", "").length() > 0
                             ? " · v" + item.optString("version", "") : "")
-                    + (item.optString("popup", "").length() > 0 ? " · Popup" : "")
+                    + ((item.optString("popup", "").length() > 0
+                            || item.optBoolean("hasPopup", false)) ? " · Popup" : "")
                     + (enabled ? " · On" : " · Off");
             TextView row = sheetRow(label, detail);
             row.setOnClickListener(new View.OnClickListener() {
@@ -3479,7 +3550,8 @@ public class MainActivity extends Activity {
 
 
     private void showExtensionOptions(final JSONArray items, final int index,
-                                      final JSONObject item) {
+                                      final JSONObject meta) {
+        final JSONObject item = getFullExtension(meta);
         java.util.List<String> labels = new java.util.ArrayList<String>();
         final java.util.List<String> actions = new java.util.ArrayList<String>();
         if (item.optString("popup", "").length() > 0) {
@@ -3513,15 +3585,16 @@ public class MainActivity extends Activity {
                                     item.optString("name", "Extension") + " options");
                         } else if ("toggle".equals(action)) {
                             try {
-                                item.put("enabled", !item.optBoolean("enabled", false));
+                                meta.put("enabled", !meta.optBoolean("enabled", false));
+                                item.put("enabled", meta.optBoolean("enabled", false));
                                 saveSaved("extensions", items);
                                 Tab tab = currentTab();
-                                if (item.optBoolean("enabled", false)) {
+                                if (meta.optBoolean("enabled", false)) {
                                     runExtensions(tab, "document_start");
                                     runExtensions(tab);
                                 } else {
                                     removeExtensionFromPage(tab,
-                                            item.optString("id", "ext"));
+                                            meta.optString("id", "ext"));
                                 }
                             } catch (Exception ignored) { }
                             showExtensions();
@@ -3533,8 +3606,9 @@ public class MainActivity extends Activity {
                                 if (j != index) next.put(items.opt(j));
                             }
                             saveSaved("extensions", next);
+                            deleteStoredExtension(meta);
                             removeExtensionFromPage(currentTab(),
-                                    item.optString("id", "ext"));
+                                    meta.optString("id", "ext"));
                             Toast.makeText(MainActivity.this, "Extension deleted",
                                     Toast.LENGTH_SHORT).show();
                             showExtensions();
@@ -3745,7 +3819,7 @@ public class MainActivity extends Activity {
                 String error = null;
                 JSONObject parsed = null;
                 try {
-                    byte[] data = readAllBytes(uri, 8 * 1024 * 1024);
+                    byte[] data = readAllBytes(uri, 50 * 1024 * 1024);
                     parsed = parseExtensionFile(fileName, data);
                     if (parsed == null) {
                         error = "No content script found in this file. "
@@ -3781,7 +3855,7 @@ public class MainActivity extends Activity {
             out.write(buffer, 0, read);
             if (out.size() > maxBytes) {
                 in.close();
-                throw new Exception("file is larger than 8 MB");
+                throw new Exception("file is larger than 50 MB");
             }
         }
         in.close();
@@ -3811,7 +3885,7 @@ public class MainActivity extends Activity {
             return parseExtensionZip(fileName, data, offset);
         }
         String text = new String(data, "UTF-8");
-        if (text.length() > 1000000) throw new Exception("code is too large");
+        if (text.length() > 20000000) throw new Exception("code is larger than 20 MB");
         if (text.contains("==UserScript==")) {
             return parseUserscript(fileName, text);
         }
@@ -3880,55 +3954,151 @@ public class MainActivity extends Activity {
                 | ((data[at + 2] & 0xFF) << 16) | ((data[at + 3] & 0xFF) << 24);
     }
 
+
+    private String readZipEntryText(java.util.zip.ZipInputStream zip, int maxBytes)
+            throws Exception {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buffer = new byte[32768];
+        int read;
+        while ((read = zip.read(buffer)) != -1) {
+            out.write(buffer, 0, read);
+            if (out.size() > maxBytes) {
+                throw new Exception("one extension file is larger than "
+                        + (maxBytes / 1000000) + " MB");
+            }
+        }
+        return new String(out.toByteArray(), "UTF-8");
+    }
+
+    private void addNeededPaths(java.util.Set<String> needed, JSONArray paths) {
+        if (paths == null) return;
+        for (int i = 0; i < paths.length(); i++) {
+            String path = paths.optString(i, "").replace('\\', '/');
+            while (path.startsWith("./")) path = path.substring(2);
+            if (path.length() > 0) needed.add(path);
+        }
+    }
+
+    private void addNeededPage(java.util.Set<String> needed,
+                               java.util.List<String> neededDirs, String pagePath) {
+        if (pagePath == null || pagePath.length() == 0) return;
+        String path = pagePath.replace('\\', '/');
+        while (path.startsWith("./")) path = path.substring(2);
+        needed.add(path);
+        int slash = path.lastIndexOf('/');
+        if (slash >= 0) neededDirs.add(path.substring(0, slash + 1));
+    }
+
     private JSONObject parseExtensionZip(String fileName, byte[] data, int offset)
             throws Exception {
+        // Pass 1: find manifest.json only, so huge packages are not all
+        // loaded into memory.
+        String manifestPath = null;
+        String manifestText = null;
+        java.util.zip.ZipInputStream scan = new java.util.zip.ZipInputStream(
+                new java.io.ByteArrayInputStream(data, offset, data.length - offset));
+        java.util.zip.ZipEntry scanEntry;
+        while ((scanEntry = scan.getNextEntry()) != null) {
+            String path = scanEntry.getName().replace('\\', '/');
+            while (path.startsWith("./")) path = path.substring(2);
+            if (path.equals("manifest.json") || path.endsWith("/manifest.json")) {
+                if (manifestPath == null || path.length() < manifestPath.length()) {
+                    manifestPath = path;
+                    manifestText = readZipEntryText(scan, 2000000);
+                }
+            }
+        }
+        scan.close();
+
+        String base = "";
+        JSONObject manifest = null;
+        java.util.Set<String> needed = new java.util.HashSet<String>();
+        java.util.List<String> neededDirs = new java.util.ArrayList<String>();
+        if (manifestPath != null && manifestText != null) {
+            base = manifestPath.substring(0,
+                    manifestPath.length() - "manifest.json".length());
+            manifest = new JSONObject(manifestText);
+            JSONArray scripts = manifest.optJSONArray("content_scripts");
+            if (scripts != null) {
+                for (int i = 0; i < scripts.length(); i++) {
+                    JSONObject script = scripts.optJSONObject(i);
+                    if (script == null) continue;
+                    addNeededPaths(needed, script.optJSONArray("js"));
+                    addNeededPaths(needed, script.optJSONArray("css"));
+                }
+            }
+            String popupPath = "";
+            JSONObject action = manifest.optJSONObject("action");
+            if (action == null) action = manifest.optJSONObject("browser_action");
+            if (action == null) action = manifest.optJSONObject("page_action");
+            if (action != null) popupPath = action.optString("default_popup", "");
+            String optionsPath = manifest.optString("options_page", "");
+            JSONObject optionsUi = manifest.optJSONObject("options_ui");
+            if (optionsPath.length() == 0 && optionsUi != null) {
+                optionsPath = optionsUi.optString("page", "");
+            }
+            addNeededPage(needed, neededDirs, popupPath);
+            addNeededPage(needed, neededDirs, optionsPath);
+            JSONArray webResources = manifest.optJSONArray("web_accessible_resources");
+            if (webResources != null) {
+                for (int i = 0; i < webResources.length(); i++) {
+                    JSONObject group = webResources.optJSONObject(i);
+                    if (group != null) addNeededPaths(needed, group.optJSONArray("resources"));
+                    else {
+                        String res = webResources.optString(i, "");
+                        if (res.length() > 0 && !res.contains("*")) needed.add(res);
+                    }
+                }
+            }
+        }
+
+        // Pass 2: read only the files the extension actually uses on
+        // pages (content scripts, popup/options, locales, resources).
         java.util.Map<String, String> files =
                 new java.util.HashMap<String, String>();
+        if (manifestPath != null) files.put(manifestPath, manifestText);
         java.util.zip.ZipInputStream zip = new java.util.zip.ZipInputStream(
                 new java.io.ByteArrayInputStream(data, offset, data.length - offset));
         java.util.zip.ZipEntry entry;
-        int total = 0;
+        long total = 0;
         while ((entry = zip.getNextEntry()) != null) {
             String path = entry.getName().replace('\\', '/');
             while (path.startsWith("./")) path = path.substring(2);
             String pl = path.toLowerCase(java.util.Locale.US);
-            if (entry.isDirectory() || !(pl.endsWith(".js") || pl.endsWith(".css")
+            if (entry.isDirectory() || files.containsKey(path)) continue;
+            boolean textFile = pl.endsWith(".js") || pl.endsWith(".css")
                     || pl.endsWith(".json") || pl.endsWith(".html")
                     || pl.endsWith(".htm") || pl.endsWith(".svg")
-                    || pl.endsWith(".txt"))) {
-                continue;
+                    || pl.endsWith(".txt");
+            if (!textFile) continue;
+            boolean wanted;
+            if (manifest == null) {
+                wanted = pl.endsWith(".js") || pl.endsWith(".css");
+            } else {
+                String rel = path.startsWith(base) ? path.substring(base.length()) : path;
+                wanted = needed.contains(rel) || needed.contains(path)
+                        || rel.startsWith("_locales/");
+                if (!wanted) {
+                    for (String dir : neededDirs) {
+                        if (rel.startsWith(dir)) { wanted = true; break; }
+                    }
+                }
+                if (!wanted) {
+                    for (String need : needed) {
+                        if (path.endsWith("/" + need)) { wanted = true; break; }
+                    }
+                }
             }
-            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-            byte[] buffer = new byte[16384];
-            int read;
-            while ((read = zip.read(buffer)) != -1) {
-                out.write(buffer, 0, read);
-                if (out.size() > 1000000) break;
+            if (!wanted) continue;
+            String content = readZipEntryText(zip, 20000000);
+            total += content.length();
+            if (total > 40000000) {
+                throw new Exception("extension page code is larger than 40 MB");
             }
-            total += out.size();
-            if (total > 3000000) throw new Exception("extension code is too large");
-            files.put(path, new String(out.toByteArray(), "UTF-8"));
+            files.put(path, content);
         }
         zip.close();
         if (files.isEmpty()) return null;
-
-        String manifestPath = null;
-        for (String path : files.keySet()) {
-            if (path.equals("manifest.json")
-                    || path.endsWith("/manifest.json")) {
-                if (manifestPath == null
-                        || path.length() < manifestPath.length()) {
-                    manifestPath = path;
-                }
-            }
-        }
-        String base = "";
-        JSONObject manifest = null;
-        if (manifestPath != null) {
-            base = manifestPath.substring(0,
-                    manifestPath.length() - "manifest.json".length());
-            manifest = new JSONObject(files.get(manifestPath));
-        }
 
         StringBuilder js = new StringBuilder();
         StringBuilder css = new StringBuilder();
@@ -4036,9 +4206,9 @@ public class MainActivity extends Activity {
                 if (!(pl.endsWith(".html") || pl.endsWith(".css")
                         || pl.endsWith(".js") || pl.endsWith(".json")
                         || pl.endsWith(".svg") || pl.endsWith(".txt"))) continue;
-                if (e.getValue().length() > 200000) continue;
+                if (e.getValue().length() > 1000000) continue;
                 resourceBytes += e.getValue().length();
-                if (resourceBytes > 600000) break;
+                if (resourceBytes > 3000000) break;
                 String mime = pl.endsWith(".css") ? "text/css"
                         : pl.endsWith(".js") ? "text/javascript"
                         : pl.endsWith(".json") ? "application/json"
@@ -4080,7 +4250,7 @@ public class MainActivity extends Activity {
                 if (e.getKey().endsWith("/" + path)) { html = e.getValue(); break; }
             }
         }
-        if (html == null || html.length() > 400000) return "";
+        if (html == null || html.length() > 2000000) return "";
         String pageDir = path.contains("/")
                 ? path.substring(0, path.lastIndexOf('/') + 1) : "";
         // Inline linked stylesheets and scripts from the same package so
@@ -4218,12 +4388,13 @@ public class MainActivity extends Activity {
                                         && current.optBoolean("custom", false)
                                         && current.optString("name", "").equals(
                                                 item.optString("name", ""))) {
+                                    deleteStoredExtension(current);
                                     continue;
                                 }
                                 next.put(items.opt(i));
                             }
                             item.remove("permissions");
-                            next.put(item);
+                            next.put(storeExtensionFull(item));
                             saveSaved("extensions", next);
                             Toast.makeText(MainActivity.this,
                                     "Extension installed and enabled: "
@@ -4234,8 +4405,9 @@ public class MainActivity extends Activity {
                             showExtensions();
                         } catch (Exception e) {
                             Toast.makeText(MainActivity.this,
-                                    "Could not install extension",
-                                    Toast.LENGTH_SHORT).show();
+                                    "Could not install extension: "
+                                            + e.getMessage(),
+                                    Toast.LENGTH_LONG).show();
                         }
                     }
                 })
