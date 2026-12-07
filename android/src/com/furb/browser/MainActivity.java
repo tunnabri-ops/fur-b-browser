@@ -109,6 +109,7 @@ public class MainActivity extends Activity {
     private static final int VOICE_SEARCH_REQUEST = 1002;
     private static final int WALLPAPER_REQUEST = 1003;
     private static final int NOTIFICATION_REQUEST = 1004;
+    private static final int EXTENSION_FILE_REQUEST = 1005;
 
     private static int INK = 0xFF101828;
     private static int MUTED = 0xFF667085;
@@ -1007,6 +1008,11 @@ public class MainActivity extends Activity {
             saveWallpaper(data.getData());
             return;
         }
+        if (requestCode == EXTENSION_FILE_REQUEST && resultCode == RESULT_OK
+                && data != null && data.getData() != null) {
+            installExtensionFromFile(data.getData());
+            return;
+        }
         if (requestCode == FILE_CHOOSER_REQUEST && filePathCallback != null) {
             Uri[] results = null;
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
@@ -1631,12 +1637,12 @@ public class MainActivity extends Activity {
                 new Runnable() {
             @Override public void run() { showSettings(); }
         });
-        addMenuRow(list, "About FUR-B", "Version 2.0.0 - Fast. Private. Beautiful.",
+        addMenuRow(list, "About FUR-B", "Version 2.1.0 - Fast. Private. Beautiful.",
                 new Runnable() {
             @Override public void run() {
                 new AlertDialog.Builder(MainActivity.this)
                         .setTitle("FUR-B")
-                        .setMessage("Version 2.0.0 - Fast. Private. Beautiful.\n\n"
+                        .setMessage("Version 2.1.0 - Fast. Private. Beautiful.\n\n"
                                 + "Tabs with groups, private tabs and split screen; "
                                 + "floating search suggestions; Brave by default plus "
                                 + "14 more search engines incl. SearXNG; custom JS/CSS "
@@ -1646,8 +1652,10 @@ public class MainActivity extends Activity {
                                 + "live cricket, price watch, offline pages, screenshot, "
                                 + "wallpaper and picture-in-picture.\n\n"
                                 + "Everything stays on this device - no account, no "
-                                + "server. Honest limits: Chrome .crx extensions cannot "
-                                + "run in Android WebView (FUR-B extensions are JS/CSS), "
+                                + "server. Extensions install from .crx/.zip/.js/.css files, URL, "
+                                + "gallery or your own code; their content scripts run on "
+                                + "matching pages. Honest limit: background/service-worker "
+                                + "parts of Chrome extensions cannot run in Android WebView, "
                                 + "and price checks run when the app opens, not from a "
                                 + "server in the background.")
                         .setPositiveButton("OK", null)
@@ -2126,7 +2134,7 @@ public class MainActivity extends Activity {
         });
 
         sectionLabel(list, "ABOUT");
-        TextView about = sheetRow("FUR-B 2.0.0",
+        TextView about = sheetRow("FUR-B 2.1.0",
                 "Fast. Private. Beautiful. All settings and data stay on this device.");
         list.addView(about);
     }
@@ -3257,6 +3265,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < items.length(); i++) {
             JSONObject item = items.optJSONObject(i);
             if (item == null || !item.optBoolean("enabled", false)) continue;
+            if (!extensionMatchesUrl(item, tab.webView.getUrl())) continue;
             String css = item.optString("css", "");
             String js = item.optString("js", "");
             StringBuilder code = new StringBuilder();
@@ -3272,6 +3281,7 @@ public class MainActivity extends Activity {
                     .append("(document.head||document.documentElement).appendChild(s);");
             }
             if (js.length() > 0) {
+                code.append(CHROME_SHIM).append("\n");
                 code.append(js).append("\n");
             }
             code.append("}catch(e){}})();");
@@ -3284,13 +3294,23 @@ public class MainActivity extends Activity {
     private void showExtensions() {
         final JSONArray items = loadExtensions();
         LinearLayout sheet = overlaySheet("Extensions");
-        TextView note = text("Built-in and custom extensions run on web pages. "
-                + "Chrome .crx files cannot run in Android WebView, so FUR-B "
-                + "extensions use JavaScript and CSS. Tap to enable or disable. "
+        TextView note = text("Install extensions like Chrome or Brave: upload a "
+                + ".crx, .zip, .js or .css file, add from a URL, use the gallery, "
+                + "or write your own code. Tap to enable or disable. "
                 + "Long-press a custom extension to delete it.",
                 12, MUTED, false);
         note.setPadding(dp(2), 0, dp(2), dp(12));
         sheet.addView(note);
+
+        TextView uploadButton = sheetRow("+  Upload Extension File",
+                "Install a .crx / .zip / .js / .css file from your device");
+        uploadButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                hideOverlay();
+                pickExtensionFile();
+            }
+        });
+        sheet.addView(uploadButton);
 
         TextView addButton = sheetRow("+  Add Custom Extension",
                 "Add your own JavaScript / CSS extension");
@@ -3377,6 +3397,429 @@ public class MainActivity extends Activity {
             });
             list.addView(row);
         }
+    }
+
+
+    // Minimal chrome.* shim so uploaded Chrome/Brave extension content
+    // scripts that use storage/runtime do not crash on the page.
+    private static final String CHROME_SHIM =
+            "(function(){if(window.__furbChromeShim)return;window.__furbChromeShim=true;"
+            + "var store={get:function(k,cb){var o={};try{if(typeof k==='string'){"
+            + "var v=localStorage.getItem('furb-ext-'+k);if(v!==null)o[k]=JSON.parse(v);}"
+            + "else if(Array.isArray(k)){k.forEach(function(x){var v=localStorage.getItem('furb-ext-'+x);"
+            + "if(v!==null)o[x]=JSON.parse(v);});}else if(k&&typeof k==='object'){"
+            + "Object.keys(k).forEach(function(x){var v=localStorage.getItem('furb-ext-'+x);"
+            + "o[x]=v!==null?JSON.parse(v):k[x];});}}catch(e){}if(cb)cb(o);return Promise.resolve(o);},"
+            + "set:function(o,cb){try{Object.keys(o||{}).forEach(function(x){"
+            + "localStorage.setItem('furb-ext-'+x,JSON.stringify(o[x]));});}catch(e){}"
+            + "if(cb)cb();return Promise.resolve();},"
+            + "remove:function(k,cb){try{(Array.isArray(k)?k:[k]).forEach(function(x){"
+            + "localStorage.removeItem('furb-ext-'+x);});}catch(e){}if(cb)cb();return Promise.resolve();},"
+            + "clear:function(cb){if(cb)cb();return Promise.resolve();}};"
+            + "var api={storage:{local:store,sync:store,session:store,"
+            + "onChanged:{addListener:function(){}}},"
+            + "runtime:{id:'furb-extension',getURL:function(p){return p||'';},"
+            + "getManifest:function(){return{};},sendMessage:function(){return Promise.resolve();},"
+            + "onMessage:{addListener:function(){}},onInstalled:{addListener:function(){}}},"
+            + "i18n:{getMessage:function(){return '';}},"
+            + "extension:{getURL:function(p){return p||'';}}};"
+            + "try{if(!window.chrome)window.chrome=api;"
+            + "else{window.chrome.storage=window.chrome.storage||api.storage;"
+            + "window.chrome.runtime=window.chrome.runtime||api.runtime;}}catch(e){}"
+            + "try{if(!window.browser)window.browser=api;}catch(e){}})();";
+
+    private boolean extensionMatchesUrl(JSONObject item, String url) {
+        JSONArray matches = item.optJSONArray("matches");
+        if (matches == null || matches.length() == 0) return true;
+        if (url == null) return false;
+        for (int i = 0; i < matches.length(); i++) {
+            if (matchPatternMatches(matches.optString(i, ""), url)) return true;
+        }
+        return false;
+    }
+
+    private boolean matchPatternMatches(String pattern, String url) {
+        if (pattern == null || pattern.length() == 0) return false;
+        if ("<all_urls>".equals(pattern)) return true;
+        try {
+            String regex = "^";
+            for (int i = 0; i < pattern.length(); i++) {
+                char c = pattern.charAt(i);
+                if (c == '*') regex += ".*";
+                else if (".+?^$()[]{}|\\".indexOf(c) >= 0) regex += "\\" + c;
+                else regex += c;
+            }
+            regex += "$";
+            return url.matches(regex);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // ---------- Install extension from an uploaded file ----------
+    // Like Chrome/Brave "load unpacked" / .crx install: the user picks
+    // a .crx, .zip (with manifest.json), .js or .css file. Content
+    // scripts from the manifest run on their matching pages.
+    private void pickExtensionFile() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                    "application/zip", "application/x-zip-compressed",
+                    "application/x-chrome-extension", "text/javascript",
+                    "application/javascript", "text/css", "*/*"});
+            startActivityForResult(
+                    Intent.createChooser(intent, "Choose extension file"),
+                    EXTENSION_FILE_REQUEST);
+        } catch (Exception e) {
+            Toast.makeText(this, "No file picker available",
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private String displayNameFor(Uri uri) {
+        String name = null;
+        try {
+            android.database.Cursor cursor = getContentResolver().query(
+                    uri, null, null, null, null);
+            if (cursor != null) {
+                int idx = cursor.getColumnIndex(
+                        android.provider.OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0 && cursor.moveToFirst()) name = cursor.getString(idx);
+                cursor.close();
+            }
+        } catch (Exception ignored) { }
+        if (name == null || name.length() == 0) name = "extension";
+        return name;
+    }
+
+    private void installExtensionFromFile(final Uri uri) {
+        final String fileName = displayNameFor(uri);
+        Toast.makeText(this, "Reading " + fileName + "…",
+                Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String error = null;
+                JSONObject parsed = null;
+                try {
+                    byte[] data = readAllBytes(uri, 8 * 1024 * 1024);
+                    parsed = parseExtensionFile(fileName, data);
+                    if (parsed == null) {
+                        error = "No content script found in this file. "
+                                + "Background-only extensions cannot run in FUR-B.";
+                    }
+                } catch (Exception e) {
+                    error = "Could not read this extension file: "
+                            + (e.getMessage() == null ? "unknown error" : e.getMessage());
+                }
+                final JSONObject result = parsed;
+                final String failure = error;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (result == null) {
+                            Toast.makeText(MainActivity.this, failure,
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        confirmInstallExtension(result, fileName);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private byte[] readAllBytes(Uri uri, int maxBytes) throws Exception {
+        java.io.InputStream in = getContentResolver().openInputStream(uri);
+        if (in == null) throw new Exception("file could not be opened");
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buffer = new byte[16384];
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            out.write(buffer, 0, read);
+            if (out.size() > maxBytes) {
+                in.close();
+                throw new Exception("file is larger than 8 MB");
+            }
+        }
+        in.close();
+        return out.toByteArray();
+    }
+
+    private JSONObject parseExtensionFile(String fileName, byte[] data)
+            throws Exception {
+        String lower = fileName.toLowerCase(java.util.Locale.US);
+        boolean isCrx = data.length > 4 && data[0] == 'C' && data[1] == 'r'
+                && data[2] == '2' && data[3] == '4';
+        boolean isZip = data.length > 2 && data[0] == 'P' && data[1] == 'K';
+        if (isCrx || isZip || lower.endsWith(".crx") || lower.endsWith(".zip")) {
+            int offset = 0;
+            if (isCrx) {
+                int version = littleEndianInt(data, 4);
+                if (version == 3) {
+                    offset = 12 + littleEndianInt(data, 8);
+                } else if (version == 2) {
+                    offset = 16 + littleEndianInt(data, 8)
+                            + littleEndianInt(data, 12);
+                }
+                if (offset < 0 || offset >= data.length) {
+                    throw new Exception("invalid .crx file");
+                }
+            }
+            return parseExtensionZip(fileName, data, offset);
+        }
+        String text = new String(data, "UTF-8");
+        if (text.length() > 1000000) throw new Exception("code is too large");
+        String name = fileName.replaceAll("\\.(js|css|txt)$", "")
+                .replaceAll("[-_]+", " ").trim();
+        if (name.length() == 0) name = "Custom Extension";
+        JSONObject item = extensionJson("custom-" + System.currentTimeMillis(),
+                name, "Installed from file: " + fileName, true,
+                lower.endsWith(".css") ? "" : text,
+                lower.endsWith(".css") ? text : "");
+        item.put("custom", true);
+        item.put("source", "file");
+        return item;
+    }
+
+    private int littleEndianInt(byte[] data, int at) {
+        if (at + 4 > data.length) return 0;
+        return (data[at] & 0xFF) | ((data[at + 1] & 0xFF) << 8)
+                | ((data[at + 2] & 0xFF) << 16) | ((data[at + 3] & 0xFF) << 24);
+    }
+
+    private JSONObject parseExtensionZip(String fileName, byte[] data, int offset)
+            throws Exception {
+        java.util.Map<String, String> files =
+                new java.util.HashMap<String, String>();
+        java.util.zip.ZipInputStream zip = new java.util.zip.ZipInputStream(
+                new java.io.ByteArrayInputStream(data, offset, data.length - offset));
+        java.util.zip.ZipEntry entry;
+        int total = 0;
+        while ((entry = zip.getNextEntry()) != null) {
+            String path = entry.getName().replace('\\', '/');
+            while (path.startsWith("./")) path = path.substring(2);
+            String pl = path.toLowerCase(java.util.Locale.US);
+            if (entry.isDirectory() || !(pl.endsWith(".js") || pl.endsWith(".css")
+                    || pl.endsWith(".json"))) {
+                continue;
+            }
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buffer = new byte[16384];
+            int read;
+            while ((read = zip.read(buffer)) != -1) {
+                out.write(buffer, 0, read);
+                if (out.size() > 1000000) break;
+            }
+            total += out.size();
+            if (total > 3000000) throw new Exception("extension code is too large");
+            files.put(path, new String(out.toByteArray(), "UTF-8"));
+        }
+        zip.close();
+        if (files.isEmpty()) return null;
+
+        String manifestPath = null;
+        for (String path : files.keySet()) {
+            if (path.equals("manifest.json")
+                    || path.endsWith("/manifest.json")) {
+                if (manifestPath == null
+                        || path.length() < manifestPath.length()) {
+                    manifestPath = path;
+                }
+            }
+        }
+        String base = "";
+        JSONObject manifest = null;
+        if (manifestPath != null) {
+            base = manifestPath.substring(0,
+                    manifestPath.length() - "manifest.json".length());
+            manifest = new JSONObject(files.get(manifestPath));
+        }
+
+        StringBuilder js = new StringBuilder();
+        StringBuilder css = new StringBuilder();
+        JSONArray matches = new JSONArray();
+        if (manifest != null) {
+            JSONArray scripts = manifest.optJSONArray("content_scripts");
+            if (scripts != null) {
+                for (int i = 0; i < scripts.length(); i++) {
+                    JSONObject script = scripts.optJSONObject(i);
+                    if (script == null) continue;
+                    JSONArray m = script.optJSONArray("matches");
+                    if (m != null) {
+                        for (int j = 0; j < m.length(); j++) matches.put(m.optString(j));
+                    }
+                    appendExtensionFiles(files, base, script.optJSONArray("js"), js);
+                    appendExtensionFiles(files, base, script.optJSONArray("css"), css);
+                }
+            }
+        }
+        if (js.length() == 0 && css.length() == 0) {
+            // No manifest content scripts: use page scripts, skipping
+            // background/popup/options code that cannot run on pages.
+            for (java.util.Map.Entry<String, String> e : files.entrySet()) {
+                String pl = e.getKey().toLowerCase(java.util.Locale.US);
+                if (pl.contains("background") || pl.contains("service_worker")
+                        || pl.contains("service-worker") || pl.contains("popup")
+                        || pl.contains("options") || pl.contains("devtools")) {
+                    continue;
+                }
+                if (pl.endsWith(".js")) js.append(e.getValue()).append("\n");
+                else if (pl.endsWith(".css")) css.append(e.getValue()).append("\n");
+            }
+        }
+        if (js.length() == 0 && css.length() == 0) return null;
+
+        String name = manifest == null ? "" : manifest.optString("name", "");
+        String description = manifest == null ? ""
+                : manifest.optString("description", "");
+        String version = manifest == null ? ""
+                : manifest.optString("version", "");
+        name = resolveExtensionMessage(files, base, name);
+        description = resolveExtensionMessage(files, base, description);
+        if (name.length() == 0) {
+            name = fileName.replaceAll("\\.(crx|zip)$", "")
+                    .replaceAll("[-_]+", " ").trim();
+        }
+        if (name.length() == 0) name = "Custom Extension";
+        if (description.length() == 0) {
+            description = "Installed from file: " + fileName;
+        }
+        JSONObject item = extensionJson("custom-" + System.currentTimeMillis(),
+                name, description, true, js.toString(), css.toString());
+        item.put("custom", true);
+        item.put("source", "file");
+        item.put("version", version);
+        if (matches.length() > 0) item.put("matches", matches);
+        JSONArray permissions = new JSONArray();
+        if (manifest != null) {
+            JSONArray perms = manifest.optJSONArray("permissions");
+            if (perms != null) {
+                for (int i = 0; i < perms.length(); i++) {
+                    permissions.put(perms.optString(i));
+                }
+            }
+            JSONArray hosts = manifest.optJSONArray("host_permissions");
+            if (hosts != null) {
+                for (int i = 0; i < hosts.length(); i++) {
+                    permissions.put(hosts.optString(i));
+                }
+            }
+        }
+        item.put("permissions", permissions);
+        return item;
+    }
+
+    private void appendExtensionFiles(java.util.Map<String, String> files,
+                                      String base, JSONArray names,
+                                      StringBuilder out) {
+        if (names == null) return;
+        for (int i = 0; i < names.length(); i++) {
+            String name = names.optString(i, "").replace('\\', '/');
+            while (name.startsWith("./")) name = name.substring(2);
+            String content = files.get(base + name);
+            if (content == null) content = files.get(name);
+            if (content == null) {
+                for (java.util.Map.Entry<String, String> e : files.entrySet()) {
+                    if (e.getKey().endsWith("/" + name)
+                            || e.getKey().equals(name)) {
+                        content = e.getValue();
+                        break;
+                    }
+                }
+            }
+            if (content != null) out.append(content).append("\n");
+        }
+    }
+
+    private String resolveExtensionMessage(java.util.Map<String, String> files,
+                                           String base, String value) {
+        if (value == null) return "";
+        if (!value.startsWith("__MSG_") || !value.endsWith("__")) return value;
+        String key = value.substring(6, value.length() - 2);
+        String[] locales = {"en", "en_US", "en_GB"};
+        for (String locale : locales) {
+            String content = files.get(base + "_locales/" + locale + "/messages.json");
+            if (content == null) {
+                content = files.get("_locales/" + locale + "/messages.json");
+            }
+            if (content == null) continue;
+            try {
+                JSONObject messages = new JSONObject(content);
+                JSONObject message = messages.optJSONObject(key);
+                if (message != null) {
+                    String text = message.optString("message", "");
+                    if (text.length() > 0) return text;
+                }
+            } catch (Exception ignored) { }
+        }
+        return key.replaceAll("([a-z])([A-Z])", "$1 $2");
+    }
+
+    private void confirmInstallExtension(final JSONObject item, String fileName) {
+        StringBuilder message = new StringBuilder();
+        message.append(item.optString("description", ""));
+        String version = item.optString("version", "");
+        if (version.length() > 0) message.append("\nVersion: ").append(version);
+        message.append("\nFile: ").append(fileName);
+        JSONArray permissions = item.optJSONArray("permissions");
+        if (permissions != null && permissions.length() > 0) {
+            message.append("\n\nPermissions it asks for:");
+            for (int i = 0; i < permissions.length() && i < 12; i++) {
+                message.append("\n• ").append(permissions.optString(i));
+            }
+        }
+        message.append("\n\nOnly install extensions from sources you trust. "
+                + "Its content scripts will run on matching pages.");
+        JSONArray existing = loadExtensions();
+        boolean updating = false;
+        for (int i = 0; i < existing.length(); i++) {
+            JSONObject current = existing.optJSONObject(i);
+            if (current != null && current.optBoolean("custom", false)
+                    && current.optString("name", "").equals(item.optString("name", ""))) {
+                updating = true;
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle((updating ? "Update extension: " : "Install extension: ")
+                        + item.optString("name", "Extension"))
+                .setMessage(message.toString())
+                .setPositiveButton(updating ? "Update" : "Install",
+                        new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        try {
+                            JSONArray items = loadExtensions();
+                            JSONArray next = new JSONArray();
+                            for (int i = 0; i < items.length(); i++) {
+                                JSONObject current = items.optJSONObject(i);
+                                if (current != null
+                                        && current.optBoolean("custom", false)
+                                        && current.optString("name", "").equals(
+                                                item.optString("name", ""))) {
+                                    continue;
+                                }
+                                next.put(items.opt(i));
+                            }
+                            item.remove("permissions");
+                            next.put(item);
+                            saveSaved("extensions", next);
+                            Toast.makeText(MainActivity.this,
+                                    "Extension installed and enabled: "
+                                            + item.optString("name", ""),
+                                    Toast.LENGTH_SHORT).show();
+                            Tab tab = currentTab();
+                            if (tab != null && !tab.isHome) tab.webView.reload();
+                            showExtensions();
+                        } catch (Exception e) {
+                            Toast.makeText(MainActivity.this,
+                                    "Could not install extension",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private void showAddExtensionDialog() {
