@@ -1,77 +1,92 @@
 # FUR-B Browser
 
-**Fast. Private. Beautiful.**
+Fast. Private. Beautiful.
 
-FUR-B is a clean, smooth browser for Android and Windows with its own
-identity — not a copy of any existing browser. A different design shows
-on each launch: **Pulse**, **River Flow** and **Orbit**, one at a time.
+FUR-B is a clean, smooth web browser with its own identity: deep-green
+chrome, green-to-cyan accent, rounded pill address bar and a bottom
+toolbar built for one-thumb use on mobile. Everything runs on-device —
+no account, no server, no hosting.
 
-![FUR-B Pulse](docs/preview7.png)
+## Android (APK first) — v2.0.0
 
-| River Flow | Orbit |
-|---|---|
-| ![River Flow](docs/preview8.png) | ![Orbit](docs/preview9.png) |
+**Browsing**
 
-## Download
+- Tabs, private tabs (never saved to history), tab groups, tab search,
+  swipe the address bar or bottom toolbar to switch tabs, pull-to-refresh
+- Split screen: a second resizable pane with its own navigation
+- Speed-dial home with shortcuts, live cricket card and your own wallpaper
+- Bookmarks, history, Collections (named page lists), downloads,
+  find in page, share/copy link, desktop site, fullscreen video, file uploads
+- Tabs restore on reopen (private tabs do not)
 
-- Android: [`FUR-B.apk`](FUR-B.apk) in this repository
-- Windows: portable build from the `windows/` folder, or the GitHub
-  Actions workflow in `windows/.github/workflows/build-exe.yml`
+**Search**
 
-## Features
-
-- Tabs and private tabs, tab search, bookmarks, history, downloads
-- Unique floating-card search suggestions: direct address, history,
-  bookmarks and live web suggestions
-- Search engines: **Brave (default)**, Google, DuckDuckGo, SearXNG
-  (three public instances plus your own custom instance), Bing, Ecosia,
+- Unique floating-card suggestions: history, bookmarks, direct address
+  and web suggestions as you type
+- Brave is the default engine, plus Google, DuckDuckGo, SearXNG
+  (three public instances or your own custom instance URL), Bing, Ecosia,
   Mojeek, Qwant, Startpage, Perplexity AI, YouTube, Yandex, Baidu, Yahoo
-- AI Chat with DuckDuckGo AI models, inside the app, no account needed
-- Extensions: built-in Dark Web, Reader Boost, Video Tools and Link
-  Cleaner, plus **custom extensions** — add your own JavaScript/CSS,
-  add from a URL, or pick from the Extension Gallery. Extensions run
-  once per page with error isolation, so they do not lag the browser.
-  Chrome `.crx` files cannot run inside Android WebView, so FUR-B
-  extensions use JavaScript and CSS.
-- Voice search, Data Saver, Night Shield, ad and tracker blocking
-- Find in page, share, desktop site, Developer Tools with a JavaScript
-  console and page source viewer
-- Three rotating themes with clean English UI
+- Voice search in Bangla or English
 
-No hosting or server is required. Everything runs on the device, using
-free public search and AI services.
+**Themes**
 
-## Build the Android APK
+- Three original themes — Pulse, River Flow and Orbit — rotating
+  automatically, a different design each launch (can be turned off)
 
-Requirements: JDK 17 and Android SDK 34 (`aapt2`, `d8`, `zipalign`,
-`apksigner`). No Gradle needed.
+**Extensions**
+
+- Built in: Dark Web, Reader Boost, Video Tools, Link Cleaner
+- Add your own custom JS/CSS extensions, install from a URL, or pick
+  from the one-tap gallery; enable, disable and delete any of them
+- Extensions run once per page, asynchronously, so they do not lag
+  or break page loads
+- Honest limit: Chrome `.crx` extensions cannot run inside Android
+  WebView — FUR-B extensions are JS/CSS
+
+**Reading and tools**
+
+- Reader mode (adjustable text size, light/dark, share)
+- Dark web toggle, translate page (15 languages, incl. Bangla)
+- Save pages offline and read them without internet
+- Screenshot to Pictures/FUR-B with share sheet
+- Video picture-in-picture
+- AI Chat panel (DuckDuckGo AI models, loads duck.ai in-app)
+- Developer Tools: page source, page info, JS console, clear cache
+- Data Saver and Night Shield
+
+**Privacy and security**
+
+- Built-in ad and tracker blocking with a blocked counter
+- Privacy dashboard: totals, clear history/cookies/cache, third-party
+  cookie block, HTTPS-only, clear on exit
+- Settings: search engine, theme, text size 85–150%, homepage shortcuts,
+  gestures, restore tabs and more
+- Password Vault: AES-256-GCM encrypted with the Android Keystore,
+  on-device only (no sync), password generator, fill and save logins
+
+**Live extras**
+
+- Live Cricket card from a real public scores feed (Bangladesh pinned
+  first); if the feed is unreachable it says so — never fake scores
+- Price Watch: watch a product page and get alerted on a price drop.
+  Checks run when the app opens (there is no server), stated in the UI
+
+Build (no Gradle, uses the shared Android toolchain):
 
 ```bash
 bash android/build-apk.sh
+# Output: FUR-B.apk (debug-signed, installable)
 ```
 
-The script expects the toolchain at `~/workspace/.android-toolchain`
-by default; adjust the paths at the top of the script for your machine.
+## Windows
 
-## Build the Windows app
+Same design and features in a Windows desktop build (Electron):
+tabs, private tabs, speed-dial home, bookmarks, history, downloads,
+find in page, desktop site, ad/tracker blocking, keyboard shortcuts
+(Ctrl+T/W/L/R/D/F/H, Ctrl+Tab).
 
-```bash
-cd windows
-npm install
-npm start          # run locally
-npm run dist       # build Setup + Portable exe
-```
-
-## Custom extensions
-
-Open **Menu → Extensions**:
-
-- **Add Custom Extension** — name, description, JavaScript and/or CSS
-- **Add Extension from URL** — load JS/CSS code from a link you trust
-- **Extension Gallery** — one-tap sample extensions
-
-Extensions run on every page you open, so only add code you trust.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+Portable exe v1.0.0 built and verified as a Windows PE executable.
+The NSIS Setup installer needs a Windows build machine (or the included
+GitHub Actions workflow on windows-latest); it cannot be finished on
+Linux without Wine. Source is in `windows/`, workflow in
+`windows/.github/workflows/build-exe.yml`.
